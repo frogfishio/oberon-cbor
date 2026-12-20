@@ -1,0 +1,602 @@
+MODULE Main;
+(* Stage 3: a real consumer of CBOR.Document and CBOR.Retained.
+   Records (synthetic; no Residiuum vectors exist, so this is not Residiuum
+   evidence) are {1: id, 2: name, 3: certificate, 4: balance, "tier": t}.
+   Prefix and suffix bytes come from the independent oracle
+   (tests/customer/fixtures.py); the client inserts the certificate pattern
+   byte(i) = (7*i + seed) MOD 256 between them.
+   The client
+   1. decodes customer A across 37-byte fragments through a reused
+      4200-byte scratch buffer into an arena-retained document,
+   2. looks up fields by integer and text key, reads the balance with
+      ReadUInt64 and re-encodes it with WriteUInt64, and checks exact
+      original spans (balance, tier, certificate, whole root),
+   3. marks the arena, fails a late record (duplicate key after the
+      certificate: reader-level in the deterministic profile, document-level
+      in the strict one) and a 4097-byte certificate, rewinds, and checks A
+      is unchanged,
+   4. builds B in the reused storage, then retires it and checks stale
+      access through storage and through rebuilt node arrays,
+   5. repeats the lookups on a borrowed document, and shows that a
+      borrowed document cannot follow compacted scratch (Moved). *)
+IMPORT CBOR, Tx := Text, D := CBOR.Document, R := CBOR.Retained, Arena, Bytes, U := Bits.U64,
+       C := IO.Console;
+
+CONST
+  PreA = "a501182a026c416461204c6f76656c61636503591000";
+  SufA = "041bffffffffffffffff647469657264676f6c64";
+  PreB = "a501182b026c477261636520486f7070657203591000";
+  SufB = "040764746965726673696c766572";
+  PreLate = "a601182c026b4c617465205265636f726403591000";
+  SufLate = "0409647469657264676f6c646474696572646c656164";
+  PreBig = "a501182d026a426967205265636f726403591001";
+  SufBig = "0409647469657264676f6c64";
+  SpanBalanceA = "1bffffffffffffffff";
+  SpanTierA = "64676f6c64";
+  SpanTierB = "6673696c766572";
+  WithinCap = 96; Bytes2 = 2; Text3 = 3; Raw = 9;
+  Fragment = 37;
+  Reserve = 8192;
+  Nodes = 64;
+  KeyBytes = 5 * 1024;  (* CBOR.KeyScratch of the profile: (depth + 1) * keys *)
+
+TYPE Customer = RECORD
+    d: D.Doc; nodes: ARRAY Nodes OF D.Node; s: R.Store
+  END;
+
+VAR failures, known: INTEGER;
+    scratch: ARRAY 4200 OF BYTE;
+    input: ARRAY Reserve OF BYTE;
+    expect: ARRAY Reserve OF BYTE;
+    out: ARRAY Reserve OF BYTE;
+    a, b, late: Customer;
+    keys: ARRAY KeyBytes OF BYTE; kc: CBOR.KeyCheck;  (* one keyed reader at a time *)
+    tier: ARRAY 4 OF BYTE;
+
+PROCEDURE Check(ok: BOOLEAN; what: STRING);
+VAR ignored: INTEGER;
+BEGIN
+  IF ok THEN ignored := C.PrintLine("ok   " + what)
+  ELSE INC(failures); ignored := C.PrintLine("FAIL " + what)
+  END
+END Check;
+
+PROCEDURE Nibble(ch: CHAR): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF (ch >= "0") & (ch <= "9") THEN n := ORD(ch) - ORD("0") ELSE n := ORD(ch) - ORD("a") + 10 END
+  RETURN n
+END Nibble;
+
+PROCEDURE PutHex(hex: STRING; VAR dst: ARRAY OF BYTE; VAR n: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(hex) DIV 2 - 1 DO
+    dst[n] := Nibble(hex[2 * i]) * 16 + Nibble(hex[2 * i + 1]); INC(n)
+  END
+END PutHex;
+
+(* prefix, certificate pattern, suffix *)
+PROCEDURE Compose(pre, suf: STRING; seed, cert: INTEGER; VAR dst: ARRAY OF BYTE): INTEGER;
+VAR n, i: INTEGER;
+BEGIN
+  n := 0; PutHex(pre, dst, n);
+  FOR i := 0 TO cert - 1 DO dst[n] := (7 * i + seed) MOD 256; INC(n) END;
+  PutHex(suf, dst, n)
+  RETURN n
+END Compose;
+
+PROCEDURE Same(x: ARRAY OF BYTE; xs, xn: INTEGER; y: ARRAY OF BYTE; ys, yn: INTEGER): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := xn = yn; i := 0;
+  WHILE same & (i < xn) DO same := x[xs + i] = y[ys + i]; INC(i) END
+  RETURN same
+END Same;
+
+PROCEDURE SameHex(x: ARRAY OF BYTE; xs, xn: INTEGER; hex: STRING): BOOLEAN;
+VAR n: INTEGER;
+BEGIN
+  n := 0; PutHex(hex, expect, n)
+  RETURN Same(x, xs, xn, expect, 0, n)
+END SameHex;
+
+PROCEDURE Profile(deterministic: BOOLEAN; VAR limits: CBOR.Limits);
+BEGIN
+  CBOR.Defaults(limits);
+  limits.depth := 4; limits.items := 64; limits.payload := 4096; limits.root := Reserve;
+  IF deterministic THEN INCL(limits.policy, CBOR.Deterministic) END
+END Profile;
+
+(* Start r for limits: deterministic limits take the key scratch. *)
+PROCEDURE Start(VAR r: CBOR.Reader; limits: CBOR.Limits): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  IF CBOR.Deterministic IN limits.policy THEN ok := CBOR.ResetKeyed(r, kc, keys, limits)
+  ELSE ok := CBOR.Reset(r, limits)
+  END
+  RETURN ok
+END Start;
+
+PROCEDURE Pull(VAR r: CBOR.Reader; limits: CBOR.Limits; src: ARRAY OF BYTE; VAR live: Bytes.Range;
+               final: BOOLEAN; VAR ev: CBOR.Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF CBOR.Deterministic IN limits.policy THEN status := CBOR.NextKeyed(r, kc, keys, src, live, final, ev)
+  ELSE status := CBOR.Next(r, src, live, final, ev)
+  END
+  RETURN status
+END Pull;
+
+(* Decode src[0 .. n) Fragment bytes at a time through the reused scratch
+   buffer into a retained document. Returns D.Ok, or the first reader or
+   document failure; errorAt is the reader's error offset. *)
+PROCEDURE Retain(src: ARRAY OF BYTE; n: INTEGER; deterministic: BOOLEAN;
+                 VAR c: Customer; VAR h: Arena.Handle; VAR errorAt: INTEGER): INTEGER;
+VAR r: CBOR.Reader; limits: CBOR.Limits; ev: CBOR.Event; live: Bytes.Range;
+    fed, status, k: INTEGER; ok: BOOLEAN;
+BEGIN
+  Profile(deterministic, limits); ok := Start(r, limits); ASSERT(ok);
+  status := R.Begin(c.d, c.nodes, c.s, h, Reserve);
+  live.start := 0; live.count := 0; fed := 0; errorAt := -1;
+  WHILE status = D.Ok DO
+    status := Pull(r, limits, scratch, live, fed = n, ev);
+    IF status = CBOR.NeedMore THEN
+      ok := Bytes.Move(scratch, live.start, live.count, 0); ASSERT(ok);
+      live.start := 0; k := 0;
+      WHILE (k < Fragment) & (fed < n) & (live.count < LEN(scratch)) DO
+        scratch[live.count] := src[fed]; INC(live.count); INC(fed); INC(k)
+      END;
+      status := D.Ok
+    ELSIF status = CBOR.Ready THEN status := R.Add(c.d, c.nodes, c.s, h, scratch, ev)
+    ELSIF status # CBOR.End THEN errorAt := CBOR.ErrorAt(r)
+    END
+  END;
+  IF status = CBOR.End THEN status := D.Ok END
+  RETURN status
+END Retain;
+
+(* Exact bytes of the value under integer key into out. *)
+PROCEDURE IntSpan(VAR c: Customer; h: Arena.Handle; key: INTEGER; VAR used: INTEGER): INTEGER;
+VAR status: INTEGER; root, v: D.Ref;
+BEGIN
+  used := 0; status := D.Root(c.d, c.nodes, root);
+  IF status = D.Ok THEN status := D.FindInt(c.d, c.nodes, root, key, v) END;
+  IF status = D.Ok THEN status := R.CopySpan(c.d, c.nodes, c.s, h, v, out, used) END
+  RETURN status
+END IntSpan;
+
+PROCEDURE TierSpan(VAR c: Customer; h: Arena.Handle; VAR used: INTEGER; VAR v: D.Ref): INTEGER;
+VAR status: INTEGER; root: D.Ref; part: Bytes.Range;
+BEGIN
+  used := 0; status := D.Root(c.d, c.nodes, root);
+  part.start := 0; part.count := LEN(tier);
+  IF status = D.Ok THEN status := R.FindText(c.d, c.nodes, c.s, h, root, tier, part, v) END;
+  IF status = D.Ok THEN status := R.CopySpan(c.d, c.nodes, c.s, h, v, out, used) END
+  RETURN status
+END TierSpan;
+
+(* Every check on A; repeated after each failed or retired neighbour. *)
+PROCEDURE CheckA(h: Arena.Handle; n: INTEGER; when: STRING);
+VAR status, used, i, seedOk: INTEGER; root, v: D.Ref; node: D.Node;
+    rest: Bytes.Range; value: UINT64; ok: BOOLEAN; w: ARRAY 16 OF BYTE;
+BEGIN
+  status := D.Root(a.d, a.nodes, root);
+  IF status = D.Ok THEN status := D.FindInt(a.d, a.nodes, root, 1, v) END;
+  IF status = D.Ok THEN status := R.Get(a.d, a.nodes, a.s, h, v, node) END;
+  Check((status = D.Ok) & (node.kind = CBOR.Unsigned) & (node.arg = U.FromWord(42)), when + ": id 42");
+  status := IntSpan(a, h, 4, used);
+  Check((status = D.Ok) & SameHex(out, 0, used, SpanBalanceA), when + ": balance span is the oracle's bytes");
+  rest.start := 0; rest.count := used;
+  status := CBOR.ReadUInt64(out, rest, value);
+  Check((status = CBOR.Ready) & (value = U.Max) & (rest.count = 0), when + ": ReadUInt64 gives 2^64-1");
+  used := 0; status := CBOR.WriteUInt64(w, used, value);
+  Check((status = CBOR.Ok) & SameHex(w, 0, used, SpanBalanceA), when + ": WriteUInt64 reproduces it");
+  status := TierSpan(a, h, used, v);
+  Check((status = D.Ok) & SameHex(out, 0, used, SpanTierA), when + ": text key tier is gold");
+  status := IntSpan(a, h, 3, used);
+  ok := (status = D.Ok) & (used = 4099) & SameHex(out, 0, 3, "591000");
+  seedOk := 0;
+  FOR i := 0 TO 4095 DO IF out[3 + i] = (7 * i + 1) MOD 256 THEN INC(seedOk) END END;
+  Check(ok & (seedOk = 4096), when + ": 4096-byte certificate span is exact");
+  used := 0;
+  status := D.Root(a.d, a.nodes, root);
+  IF status = D.Ok THEN status := R.CopySpan(a.d, a.nodes, a.s, h, root, out, used) END;
+  Check((status = D.Ok) & Same(out, 0, used, input, 0, n), when + ": root span equals the input")
+END CheckA;
+
+PROCEDURE Borrowed(n: INTEGER);
+VAR d: D.Doc; nodes: ARRAY Nodes OF D.Node; r: CBOR.Reader; limits: CBOR.Limits;
+    ev: CBOR.Event; live, span, payload, part: Bytes.Range; status, m, k, fed, used: INTEGER;
+    ok: BOOLEAN; root, v: D.Ref;
+BEGIN
+  (* whole record in place *)
+  Profile(TRUE, limits); ok := Start(r, limits) & D.Begin(d, nodes, D.Borrowed); ASSERT(ok);
+  live.start := 0; live.count := n; status := D.Ok;
+  WHILE status = D.Ok DO
+    status := Pull(r, limits, input, live, TRUE, ev);
+    IF status = CBOR.Ready THEN status := D.Add(d, nodes, input, ev) END
+  END;
+  Check((status = CBOR.End) & D.IsReady(d), "borrowed: A builds in place");
+  status := D.Root(d, nodes, root);
+  part.start := 0; part.count := LEN(tier);
+  IF status = D.Ok THEN status := D.FindText(d, nodes, input, root, tier, part, v) END;
+  IF status = D.Ok THEN status := D.Span(d, nodes, v, span, payload) END;
+  Check((status = D.Ok) & SameHex(input, span.start, span.count, SpanTierA), "borrowed: tier span in place");
+  status := D.FindInt(d, nodes, root, 4, v);
+  IF status = D.Ok THEN status := D.Span(d, nodes, v, span, payload) END;
+  Check((status = D.Ok) & SameHex(input, span.start, span.count, SpanBalanceA), "borrowed: balance span in place");
+  used := 0; status := D.Write(d, nodes, input, root, out, used);
+  Check((status = D.Ok) & Same(out, 0, used, input, 0, n), "borrowed: preferred re-serialization equals the input");
+  used := 0; status := D.Write(d, nodes, input, root, tier, used);
+  Check((status = CBOR.NoSpace) & (used = 0) & (tier[0] = ORD("t")), "borrowed: Write to a short buffer writes nothing");
+  (* late duplicate under the strict profile: found by the document *)
+  m := Compose(PreLate, SufLate, 3, 4096, input);
+  Profile(FALSE, limits); ok := CBOR.Reset(r, limits) & D.Begin(d, nodes, D.Borrowed); ASSERT(ok);
+  live.start := 0; live.count := m; status := D.Ok;
+  WHILE status = D.Ok DO
+    status := CBOR.Next(r, input, live, TRUE, ev);
+    IF status = CBOR.Ready THEN status := D.Add(d, nodes, input, ev) END
+  END;
+  Check((status = D.DuplicateKey) & ~D.IsReady(d), "borrowed: strict late duplicate is DuplicateKey");
+  Check(D.Root(d, nodes, root) = D.Stale, "borrowed: failed document has no root");
+  (* borrowed documents cannot follow compacted scratch *)
+  n := Compose(PreA, SufA, 1, 4096, input);
+  Profile(TRUE, limits); ok := Start(r, limits) & D.Begin(d, nodes, D.Borrowed); ASSERT(ok);
+  live.start := 0; live.count := 0; fed := 0; status := D.Ok;
+  WHILE status = D.Ok DO
+    status := Pull(r, limits, scratch, live, fed = n, ev);
+    IF status = CBOR.NeedMore THEN
+      ok := Bytes.Move(scratch, live.start, live.count, 0); ASSERT(ok);
+      live.start := 0; k := 0;
+      WHILE (k < Fragment) & (fed < n) DO scratch[live.count] := input[fed]; INC(live.count); INC(fed); INC(k) END;
+      status := D.Ok
+    ELSIF status = CBOR.Ready THEN status := D.Add(d, nodes, scratch, ev)
+    END
+  END;
+  Check(status = D.Moved, "borrowed: compacted scratch is Moved")
+END Borrowed;
+
+(* Deterministic emission of caller-sorted keys (CBOR.Keys). Expected
+   bytes are the oracle's: {1: 0, 2: 0, "a": 0} bytewise, and
+   {"a": 0, 1000: 0} length-first. *)
+PROCEDURE Key(VAR k: CBOR.KeyOrder; VAR used: INTEGER; key: INTEGER; text: BOOLEAN): INTEGER;
+VAR status: INTEGER; part: Bytes.Range;
+BEGIN
+  CBOR.BeginKey(k, used);
+  part.start := 0; part.count := 1;
+  IF text THEN status := CBOR.WriteText(out, used, tier, part)  (* "t" *)
+  ELSE status := CBOR.WriteInt(out, used, key)
+  END;
+  ASSERT(status = CBOR.Ok)
+  RETURN CBOR.EndKey(k, out, used)
+END Key;
+
+PROCEDURE Keys;
+VAR k: CBOR.KeyOrder; used, status, before: INTEGER; ok: BOOLEAN;
+BEGIN
+  used := 0; CBOR.BeginKeys(k, FALSE);
+  ok := (CBOR.WriteMap(out, used, 3) = CBOR.Ok)
+    & (Key(k, used, 1, FALSE) = CBOR.Ok) & (CBOR.WriteInt(out, used, 0) = CBOR.Ok)
+    & (Key(k, used, 2, FALSE) = CBOR.Ok) & (CBOR.WriteInt(out, used, 0) = CBOR.Ok)
+    & (Key(k, used, 0, TRUE) = CBOR.Ok) & (CBOR.WriteInt(out, used, 0) = CBOR.Ok);
+  Check(ok & SameHex(out, 0, used, "a301000200617400"), "keys: bytewise order emits the oracle's bytes");
+  before := used; status := Key(k, used, 3, FALSE);
+  Check((status = CBOR.OutOfOrder) & (used = before), "keys: a smaller key after text is OutOfOrder and removed");
+  status := Key(k, used, 0, TRUE);
+  Check((status = CBOR.DuplicateKey) & (used = before), "keys: a repeated key is DuplicateKey and removed");
+  used := 0; CBOR.BeginKeys(k, TRUE);
+  ok := (CBOR.WriteMap(out, used, 2) = CBOR.Ok)
+    & (Key(k, used, 0, TRUE) = CBOR.Ok) & (CBOR.WriteInt(out, used, 0) = CBOR.Ok)
+    & (Key(k, used, 1000, FALSE) = CBOR.Ok) & (CBOR.WriteInt(out, used, 0) = CBOR.Ok);
+  Check(ok & SameHex(out, 0, used, "a26174001903e800"), "keys: length-first puts the shorter key first");
+  used := 0; CBOR.BeginKeys(k, FALSE);
+  ok := (Key(k, used, 0, TRUE) = CBOR.Ok) & (Key(k, used, 1000, FALSE) = CBOR.OutOfOrder);
+  Check(ok, "keys: bytewise order rejects the same pair")
+END Keys;
+
+(* A map of 257 pairs {0: 0, 1: 0, ...} is kept but not indexed: key
+   lookups refuse (NotIndexed) instead of answering without the duplicate
+   check (DEFECTS.md CBOR-D4). *)
+PROCEDURE ManyPairs;
+VAR d: D.Doc; nodes: ARRAY 600 OF D.Node; r: CBOR.Reader; limits: CBOR.Limits; ev: CBOR.Event;
+    live: Bytes.Range; status, used, i: INTEGER; ok: BOOLEAN; root, v: D.Ref;
+BEGIN
+  used := 0; ok := CBOR.WriteMap(input, used, D.MaxPairs + 1) = CBOR.Ok;
+  FOR i := 0 TO D.MaxPairs DO
+    ok := ok & (CBOR.WriteInt(input, used, i) = CBOR.Ok) & (CBOR.WriteInt(input, used, 0) = CBOR.Ok)
+  END;
+  CBOR.Defaults(limits); ok := ok & CBOR.Reset(r, limits) & D.Begin(d, nodes, D.Borrowed); ASSERT(ok);
+  live.start := 0; live.count := used; status := D.Ok;
+  WHILE status = D.Ok DO
+    status := CBOR.Next(r, input, live, TRUE, ev);
+    IF status = CBOR.Ready THEN status := D.Add(d, nodes, input, ev) END
+  END;
+  ok := (status = CBOR.End) & (D.Root(d, nodes, root) = D.Ok);
+  Check(ok & (D.FindInt(d, nodes, root, 1, v) = D.NotIndexed), "257-pair map is kept but not indexed")
+END ManyPairs;
+
+(* Preferred bignums (CBOR.WriteBignum). Expected bytes are RFC 8949
+   Appendix A rows: 18446744073709551616, -18446744073709551617,
+   18446744073709551615 and -18446744073709551616. *)
+PROCEDURE Bignum(hex: STRING; negative: BOOLEAN; expected: STRING; what: STRING);
+VAR mag: ARRAY 16 OF BYTE; n, used, status: INTEGER; part: Bytes.Range;
+BEGIN
+  n := 0; PutHex(hex, mag, n); part.start := 0; part.count := n;
+  used := 0; status := CBOR.WriteBignum(out, used, negative, mag, part);
+  Check((status = CBOR.Ok) & SameHex(out, 0, used, expected), "bignum: " + what)
+END Bignum;
+
+PROCEDURE Bignums;
+VAR mag: ARRAY 9 OF BYTE; small: ARRAY 10 OF BYTE; used, i, status: INTEGER; part: Bytes.Range; ok: BOOLEAN;
+BEGIN
+  Bignum("010000000000000000", FALSE, "c249010000000000000000", "2^64 stays a bignum");
+  Bignum("010000000000000000", TRUE, "c349010000000000000000", "-2^64-1 stays a bignum");
+  Bignum("ffffffffffffffff", FALSE, "1bffffffffffffffff", "2^64-1 becomes an integer");
+  Bignum("ffffffffffffffff", TRUE, "3bffffffffffffffff", "-2^64 becomes an integer");
+  Bignum("000005", FALSE, "05", "leading zeros are dropped");
+  Bignum("00010000000000000000", FALSE, "c249010000000000000000", "leading zero before 2^64");
+  FOR i := 0 TO 8 DO mag[i] := 0 END; mag[0] := 1;
+  FOR i := 0 TO 9 DO small[i] := 0A5H END;
+  part.start := 0; part.count := 9; used := 0;
+  status := CBOR.WriteBignum(small, used, FALSE, mag, part);
+  ok := (status = CBOR.NoSpace) & (used = 0);
+  FOR i := 0 TO 9 DO ok := ok & (small[i] = 0A5H) END;
+  Check(ok, "bignum: NoSpace writes nothing")
+END Bignums;
+
+(* In-place writes (handoff 2, item 2). The expected bytes are built from a
+   snapshot of the buffer taken before the call and the RFC 8949 head rule
+   (lengths below 24 in the initial byte, below 256 after 18H/38H/58H/78H),
+   never from the writer. *)
+
+
+PROCEDURE FillWithin(VAR buf: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(buf) - 1 DO buf[i] := 61H + i MOD 26 END   (* ASCII letters *)
+END FillWithin;
+
+PROCEDURE ExpectWithin(orig: ARRAY OF BYTE; used, op, start, count: INTEGER;
+                       VAR exp: ARRAY OF BYTE; VAR n: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  n := 0;
+  FOR i := 0 TO used - 1 DO exp[n] := orig[i]; INC(n) END;
+  IF op # Raw THEN
+    IF count < 24 THEN exp[n] := op * 32 + count; INC(n)
+    ELSE exp[n] := op * 32 + 24; exp[n + 1] := count; INC(n, 2)
+    END
+  END;
+  FOR i := start TO start + count - 1 DO exp[n] := orig[i]; INC(n) END
+END ExpectWithin;
+
+PROCEDURE Within(op, used, start, count: INTEGER; what: STRING);
+VAR buf, orig, exp: ARRAY WithinCap OF BYTE; n, u, status, i: INTEGER; part: Bytes.Range; ok: BOOLEAN;
+BEGIN
+  FillWithin(buf); orig := buf; ExpectWithin(orig, used, op, start, count, exp, n);
+  part.start := start; part.count := count; u := used;
+  IF op = Bytes2 THEN status := CBOR.WriteBytesWithin(buf, u, part)
+  ELSIF op = Text3 THEN status := CBOR.WriteTextWithin(buf, u, part)
+  ELSE status := CBOR.WriteRawWithin(buf, u, part)
+  END;
+  ok := (status = CBOR.Ok) & (u = n) & Same(buf, 0, n, exp, 0, n);
+  FOR i := n TO WithinCap - 1 DO ok := ok & (buf[i] = orig[i]) END;   (* nothing past used *)
+  Check(ok, "within: " + what)
+END Within;
+
+(* A refusal leaves buf and used exactly as they were. *)
+PROCEDURE Refused(op, used, start, count, expected: INTEGER; bad: BOOLEAN; what: STRING);
+VAR buf, orig: ARRAY 16 OF BYTE; u, status: INTEGER; part: Bytes.Range;
+BEGIN
+  FillWithin(buf); IF bad THEN buf[start] := 0FFH END; orig := buf;
+  part.start := start; part.count := count; u := used;
+  IF op = Bytes2 THEN status := CBOR.WriteBytesWithin(buf, u, part)
+  ELSIF op = Text3 THEN status := CBOR.WriteTextWithin(buf, u, part)
+  ELSIF op = Raw THEN status := CBOR.WriteRawWithin(buf, u, part)
+  ELSE status := CBOR.WriteBignumWithin(buf, u, FALSE, part)
+  END;
+  Check((status = expected) & (u = used) & Same(buf, 0, 16, orig, 0, 16), "within refused: " + what)
+END Refused;
+
+PROCEDURE WithinBignum(hex: STRING; at, used: INTEGER; expected: STRING; what: STRING);
+VAR buf: ARRAY 32 OF BYTE; n, u, status, i: INTEGER; part: Bytes.Range;
+BEGIN
+  FOR i := 0 TO 31 DO buf[i] := 0A5H END;
+  n := at; PutHex(hex, buf, n); part.start := at; part.count := n - at;
+  u := used; status := CBOR.WriteBignumWithin(buf, u, FALSE, part);
+  Check((status = CBOR.Ok) & SameHex(buf, used, u - used, expected), "within bignum: " + what)
+END WithinBignum;
+
+PROCEDURE Aliasing;
+VAR buf, orig, exp: ARRAY 16 OF BYTE; u, n, status: INTEGER; part: Bytes.Range;
+BEGIN
+  Within(Bytes2, 10, 0, 5, "bytes, source before used");
+  Within(Bytes2, 10, 8, 5, "bytes, source across the head position");
+  Within(Bytes2, 10, 10, 5, "bytes, source at used");
+  Within(Bytes2, 10, 11, 5, "bytes, source inside the payload destination");
+  Within(Bytes2, 10, 12, 30, "bytes, 2-byte head, overlapping payload");
+  Within(Bytes2, 10, 40, 5, "bytes, source after the written bytes");
+  Within(Bytes2, 10, 5, 30, "bytes, source covers head and payload");
+  Within(Bytes2, 10, 10, 0, "bytes, empty source");
+  Within(Text3, 10, 8, 5, "text, source across the head position");
+  Within(Text3, 10, 11, 5, "text, source inside the payload destination");
+  Within(Text3, 0, 0, 30, "text, source at 0 written at 0");
+  Within(Raw, 10, 8, 5, "raw, source overlapping before");
+  Within(Raw, 10, 12, 5, "raw, source overlapping after");
+  Within(Raw, 0, 0, 20, "raw, source in place");
+  WithinBignum("010000000000000000", 0, 0, "c249010000000000000000", "2^64 written over its own magnitude");
+  WithinBignum("010000000000000000", 1, 0, "c249010000000000000000", "magnitude one byte ahead");
+  WithinBignum("00010000000000000000", 0, 2, "c249010000000000000000", "magnitude behind, leading zero");
+  WithinBignum("ffffffffffffffff", 0, 0, "1bffffffffffffffff", "2^64-1 over its own magnitude");
+  WithinBignum("000005", 0, 0, "05", "leading zeros, in place");
+  Refused(Bytes2, 10, 0, 6, CBOR.NoSpace, FALSE, "bytes NoSpace");
+  Refused(Text3, 10, 9, 6, CBOR.NoSpace, FALSE, "text NoSpace");
+  Refused(Raw, 10, 0, 7, CBOR.NoSpace, FALSE, "raw NoSpace");
+  Refused(9 + 1, 0, 0, 16, CBOR.NoSpace, FALSE, "bignum NoSpace (16-byte magnitude)");
+  Refused(Text3, 0, 2, 4, CBOR.InvalidText, TRUE, "invalid UTF-8");
+  Refused(Bytes2, 0, 12, 5, CBOR.InvalidRange, FALSE, "source past the array");
+  Refused(Bytes2, 17, 0, 1, CBOR.InvalidRange, FALSE, "used past the array");
+  (* retry: after NoSpace the caller frees room and calls again *)
+  FillWithin(buf); orig := buf; part.start := 8; part.count := 6; u := 10;
+  status := CBOR.WriteBytesWithin(buf, u, part);
+  Check((status = CBOR.NoSpace) & (u = 10) & Same(buf, 0, 16, orig, 0, 16), "within retry: first call NoSpace");
+  u := 2; status := CBOR.WriteBytesWithin(buf, u, part);
+  ExpectWithin(orig, 2, Bytes2, 8, 6, exp, n);
+  Check((status = CBOR.Ok) & (u = n) & Same(buf, 0, n, exp, 0, n), "within retry: second call after freeing room")
+END Aliasing;
+
+(* Known failures, DX.md CBOR-M1: the plain writers with source and
+   destination in the same array. The contract forbids it (docs/CONTRACT.md,
+   aliasing) and RC2 has no way to detect it, so the result is unspecified;
+   these cases record what it does today. They are not passes: each is
+   counted as known while the output differs from the Within result, and an
+   unexpected match fails the run so the finding is re-examined (for
+   example when an aliasing capability lands). Cases A, C, E, F, G of
+   E/probes/alias. *)
+PROCEDURE KnownM1(op, used, start, count: INTEGER; what: STRING);
+VAR buf, orig, exp: ARRAY WithinCap OF BYTE; n, u, status, i, ignored: INTEGER; part: Bytes.Range; same: BOOLEAN;
+BEGIN
+  FillWithin(buf); orig := buf; part.start := start; part.count := count; u := used;
+  IF op = Bytes2 THEN ExpectWithin(orig, used, op, start, count, exp, n); status := CBOR.WriteBytes(buf, u, buf, part)
+  ELSIF op = Text3 THEN ExpectWithin(orig, used, op, start, count, exp, n); status := CBOR.WriteText(buf, u, buf, part)
+  ELSIF op = Raw THEN ExpectWithin(orig, used, op, start, count, exp, n); status := CBOR.WriteRaw(buf, u, buf, part)
+  ELSE (* bignum of count >= 9 magnitude bytes, no leading zero: tag 2, head, magnitude *)
+    n := 0; FOR i := 0 TO used - 1 DO exp[n] := orig[i]; INC(n) END;
+    exp[n] := 0C2H; exp[n + 1] := 40H + count; INC(n, 2);
+    FOR i := start TO start + count - 1 DO exp[n] := orig[i]; INC(n) END;
+    status := CBOR.WriteBignum(buf, u, FALSE, buf, part)
+  END;
+  same := (status = CBOR.Ok) & (u = n) & Same(buf, 0, n, exp, 0, n);
+  IF same THEN Check(FALSE, "CBOR-M1 known failure now matches; re-examine M1: " + what)
+  ELSE INC(known); ignored := C.PrintLine("KNOWN CBOR-M1 (shared storage, unspecified): " + what)
+  END
+END KnownM1;
+
+PROCEDURE AliasingKnown;
+VAR ignored: INTEGER;
+BEGIN
+  KnownM1(Bytes2, 0, 0, 4, "A WriteBytes at 0 from buf[0..4)");
+  KnownM1(Bytes2, 2, 0, 6, "C WriteBytes at 2 from buf[0..6)");
+  KnownM1(Raw, 2, 0, 4, "E WriteRaw at 2 from buf[0..4)");
+  KnownM1(Text3, 0, 0, 3, "F WriteText at 0 from buf[0..3)");
+  KnownM1(Raw + 1, 0, 0, 9, "G WriteBignum at 0 from buf[0..9)");
+  ignored := C.PrintLine("known CBOR-M1 failures: " + Tx.FromInt(known) + " of 5")
+END AliasingKnown;
+
+(* Keyed reading (docs/READER-MEMORY.md): the binding rules, and the worst
+   case of the profile in a scratch array of exactly KeyScratch bytes:
+   maps nested to the depth limit, each holding a previous key and a
+   current key of exactly limits.keys encoded bytes. *)
+PROCEDURE Keyed;
+CONST Key = 1024; Text = Key - 3;  (* 79 hh ll + 1021 bytes = 1024 *)
+VAR r, other: CBOR.Reader; k2: CBOR.KeyCheck; limits: CBOR.Limits; ev: CBOR.Event; live, part: Bytes.Range;
+    k1text, k2text: ARRAY Text OF BYTE; small: ARRAY KeyBytes - 1 OF BYTE; big: ARRAY 12000 OF BYTE;
+    used, i, level, status: INTEGER; ok: BOOLEAN;
+BEGIN
+  CBOR.Canonical(limits); limits.depth := 4; limits.keys := Key; limits.items := 64; limits.root := 12000;
+  Check(CBOR.KeyScratch(limits) = KeyBytes, "keyed: KeyScratch is (depth + 1) * keys");
+  Check(~CBOR.Reset(r, limits), "keyed: Reset refuses deterministic limits");
+  Check(~CBOR.ResetKeyed(r, kc, small, limits), "keyed: ResetKeyed refuses a short scratch array");
+  FOR i := 0 TO Text - 1 DO k1text[i] := ORD("k"); k2text[i] := ORD("k") END;
+  k2text[Text - 1] := ORD("l");
+  part.start := 0; part.count := Text; used := 0; ok := TRUE;
+  FOR level := 1 TO 4 DO
+    ok := ok & (CBOR.WriteMap(big, used, 2) = CBOR.Ok)
+         & (CBOR.WriteText(big, used, k1text, part) = CBOR.Ok) & (CBOR.WriteInt(big, used, 0) = CBOR.Ok)
+         & (CBOR.WriteText(big, used, k2text, part) = CBOR.Ok)
+  END;
+  ok := ok & (CBOR.WriteInt(big, used, 0) = CBOR.Ok); ASSERT(ok);
+  ok := CBOR.ResetKeyed(r, kc, keys, limits); ASSERT(ok);
+  live.start := 0; live.count := used;
+  REPEAT status := CBOR.NextKeyed(r, kc, keys, big, live, TRUE, ev) UNTIL status # CBOR.Ready;
+  Check((status = CBOR.End) & (CBOR.Offset(r) = used),
+        "keyed: 4 nested maps of 1024-byte keys fit a KeyScratch-sized scratch");
+  (* the same keys in the wrong order, at the innermost level *)
+  ok := CBOR.ResetKeyed(r, kc, keys, limits); ASSERT(ok);
+  (* level L (1..4) is a2, key 1, 00, key 2: 2050 bytes, then the final 00
+     (8201 bytes). The innermost first key ends at 3 * 2050 + 1024 = 7174;
+     its second key starts at 7176. *)
+  ASSERT(used = 8201);
+  big[7174] := ORD("m");   (* innermost first key now ends in "m" > "l" *)
+  live.start := 0; live.count := used;
+  REPEAT status := CBOR.NextKeyed(r, kc, keys, big, live, TRUE, ev) UNTIL status # CBOR.Ready;
+  Check((status = CBOR.OutOfOrder) & (CBOR.ErrorAt(r) = 7176),
+        "keyed: innermost keys out of order are OutOfOrder at the second key");
+  (* binding: Next on a keyed reader, a KeyCheck of another reader, another scratch length *)
+  ok := CBOR.ResetKeyed(r, kc, keys, limits) & CBOR.ResetKeyed(other, k2, keys, limits); ASSERT(ok);
+  live.start := 0; live.count := used;
+  Check(CBOR.Next(r, big, live, TRUE, ev) = CBOR.InvalidState, "keyed: Next on a keyed reader is InvalidState");
+  Check(CBOR.NextKeyed(r, k2, keys, big, live, TRUE, ev) = CBOR.InvalidState,
+        "keyed: another reader's KeyCheck is InvalidState");
+  Check((CBOR.NextKeyed(r, kc, small, big, live, TRUE, ev) = CBOR.InvalidState) & (live.start = 0)
+        & (CBOR.Offset(r) = 0), "keyed: a scratch array of another length is InvalidState, nothing consumed");
+  Check(CBOR.NextKeyed(r, kc, keys, big, live, TRUE, ev) = CBOR.Ready, "keyed: the bound pair still reads")
+END Keyed;
+
+PROCEDURE main*(): INTEGER;
+VAR h: Arena.Handle; m1, m2: Arena.Marker; n, nb, used, status, errorAt, afterA: INTEGER;
+    v, rootB: D.Ref; node: D.Node; ok: BOOLEAN;
+BEGIN
+  tier[0] := ORD("t"); tier[1] := ORD("i"); tier[2] := ORD("e"); tier[3] := ORD("r");
+  status := Arena.Open(h, 4 * Reserve); ASSERT(status = Arena.Ok);
+
+  n := Compose(PreA, SufA, 1, 4096, input);
+  status := Retain(input, n, TRUE, a, h, errorAt);
+  Check((status = D.Ok) & D.IsReady(a.d) & (n = 4138), "retained: A decodes across fragments");
+  afterA := Arena.Used(h);
+  Check(afterA = Reserve, "retained: A holds one reserved block");
+  CheckA(h, n, "A");
+
+  status := Arena.Mark(h, m1); ASSERT(status = Arena.Ok);
+  nb := Compose(PreLate, SufLate, 3, 4096, input);
+  status := Retain(input, nb, TRUE, late, h, errorAt);
+  Check((status = CBOR.DuplicateKey) & (errorAt = 4129), "deterministic late duplicate is DuplicateKey@4129");
+  status := Arena.Rewind(h, m1); ASSERT(status = Arena.Ok);
+  status := Arena.Mark(h, m1); ASSERT(status = Arena.Ok);
+  status := Retain(input, nb, FALSE, late, h, errorAt);
+  Check((status = D.DuplicateKey) & ~D.IsReady(late.d), "strict late duplicate fails at completion");
+  status := Arena.Rewind(h, m1); ASSERT(status = Arena.Ok);
+  status := Arena.Mark(h, m1); ASSERT(status = Arena.Ok);
+  nb := Compose(PreBig, SufBig, 4, 4097, input);
+  status := Retain(input, nb, TRUE, late, h, errorAt);
+  Check((status = CBOR.TooLarge) & (errorAt = 17), "4097-byte certificate is TooLarge@17");
+  status := Arena.Rewind(h, m1); ASSERT(status = Arena.Ok);
+  Check(Arena.Used(h) = afterA, "rewind returns the failed records' storage");
+  n := Compose(PreA, SufA, 1, 4096, input);
+  CheckA(h, n, "A after failures");
+
+  (* B reuses the storage the failures returned *)
+  status := Arena.Mark(h, m2); ASSERT(status = Arena.Ok);
+  nb := Compose(PreB, SufB, 2, 4096, input);
+  status := Retain(input, nb, TRUE, b, h, errorAt);
+  Check((status = D.Ok) & (Arena.Used(h) = 2 * Reserve), "B builds in the reused storage");
+  status := TierSpan(b, h, used, v);
+  Check((status = D.Ok) & SameHex(out, 0, used, SpanTierB), "B: tier is silver");
+  status := D.Root(b.d, b.nodes, rootB);
+  status := Arena.Rewind(h, m2); ASSERT(status = Arena.Ok);
+  Check(R.Get(b.d, b.nodes, b.s, h, v, node) = D.Stale, "retired storage: Get is Stale");
+  used := 0;
+  Check(R.CopySpan(b.d, b.nodes, b.s, h, rootB, out, used) = D.Stale, "retired storage: CopySpan is Stale");
+  status := TierSpan(b, h, used, v);
+  Check(status = D.Stale, "retired storage: FindText is Stale");
+  ok := D.Begin(b.d, b.nodes, D.Retained);
+  Check(ok & (D.Get(b.d, b.nodes, v, node) = D.Stale), "rebuilt node array: old Ref is Stale");
+  n := Compose(PreA, SufA, 1, 4096, input);
+  CheckA(h, n, "A after B retired");
+
+  status := Arena.Reset(h); ASSERT(status = Arena.Ok);
+  status := D.Root(a.d, a.nodes, rootB);
+  Check(R.Get(a.d, a.nodes, a.s, h, rootB, node) = D.Stale, "arena reset: A is Stale");
+
+  Borrowed(n);
+  Keys;
+  ManyPairs;
+  Bignums;
+  Aliasing;
+  AliasingKnown;
+  Keyed;
+  status := Arena.Release(h);
+  IF failures = 0 THEN ok := C.PrintLine("customer: all checks passed") = 0 END
+  RETURN failures
+END main;
+END Main.

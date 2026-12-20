@@ -1,0 +1,30 @@
+MODULE Main;
+IMPORT CBOR, Bytes, D := CBOR.Document;
+
+PROCEDURE main(): INTEGER;
+VAR input, output: ARRAY 2 OF BYTE; small: ARRAY 1 OF BYTE;
+    r: CBOR.Reader; limits: CBOR.Limits; event: CBOR.Event;
+    doc: D.Doc; nodes: ARRAY 1 OF D.Node; root: D.Ref; node: D.Node;
+    live: Bytes.Range; used, value, result: INTEGER;
+BEGIN
+  result := 0; input[0] := 24; input[1] := 24;
+  CBOR.Defaults(limits);
+  IF ~CBOR.Reset(r, limits) OR ~D.Begin(doc, nodes, D.Borrowed) THEN result := 40 END;
+  live.start := 0; live.count := 1;
+  IF (result = 0) & (CBOR.Next(r, input, live, FALSE, event) # CBOR.NeedMore) THEN result := 41 END;
+  live.count := 2;
+  IF (result = 0) & (CBOR.Next(r, input, live, TRUE, event) # CBOR.Ready) THEN result := 42 END;
+  IF (result = 0) & (~CBOR.AsInt(event, value) OR (value # 24)) THEN result := 43 END;
+  IF (result = 0) & (D.Add(doc, nodes, input, event) # D.Ok) THEN result := 49 END;
+  IF (result = 0) & (D.Root(doc, nodes, root) # D.Ok) THEN result := 50 END;
+  IF (result = 0) & (D.Get(doc, nodes, root, node) # D.Ok) THEN result := 51 END;
+  IF (result = 0) & ((node.kind # CBOR.Unsigned) OR (node.span.count # 2)) THEN result := 52 END;
+  IF (result = 0) & (CBOR.Next(r, input, live, TRUE, event) # CBOR.End) THEN result := 44 END;
+  used := 0; small[0] := 165;
+  IF (result = 0) & (CBOR.WriteInt(small, used, 24) # CBOR.NoSpace) THEN result := 45 END;
+  IF (result = 0) & ((used # 0) OR (small[0] # 165)) THEN result := 46 END;
+  IF (result = 0) & (CBOR.WriteInt(output, used, 24) # CBOR.Ok) THEN result := 47 END;
+  IF (result = 0) & ((used # 2) OR (output[0] # 24) OR (output[1] # 24)) THEN result := 48 END
+RETURN result
+END main;
+END Main.

@@ -1,0 +1,13 @@
+lock_version = 4
+roots = ["@oberon/stdlib"]
+
+[[packages]]
+name = "@oberon/stdlib"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+storage_id = "01MA7NE4H7F00RB598FR99ANHW"
+capsule_sha256 = "2a319118fa7d03727de170a5d325b6a0bd64a717c2fd8850b1ff6605045effc8"
+source = "registry"
+source_server = "https://get.gritpack.org:443"
+dependencies = []

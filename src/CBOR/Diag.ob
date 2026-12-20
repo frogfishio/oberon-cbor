@@ -1,0 +1,253 @@
+MODULE CBOR.Diag;
+(* RFC 8949 section 8 diagnostic notation, rendered from reader events, so
+   it reflects the encoding: indefinite items as [_ ...], {_ ...} and
+   (_ chunk, ...), empty indefinite strings as ''_ and ""_. Spelling follows
+   the C reference (libcbor8949 0.1.3) so the two can be compared:
+   * text in double quotes, with ", \ and bytes below 20H escaped (\u00XX);
+     other bytes are copied as they are;
+   * byte strings as h'hex' (lower case);
+   * tags as N(item), simple values as simple(N);
+   * floats as the shortest decimal that reads back to the same binary64,
+     positional for decimal exponents -7 < x < 21, otherwise d.ddde+x
+     (always a fraction digit), Infinity, -Infinity and NaN (every NaN
+     payload prints as NaN);
+   * the items of a sequence separated by ", ".
+   Heap-free.
+
+   Floats (DX.md CBOR-F1, CBOR-F2): RC2 has no binary64 bit cast, so a
+   non-NaN value is built exactly with FLT and PACK. Text.Real gives the
+   shortest digits only inside its own spelling, so that spelling is read
+   back into digits and exponent and then spelled the RFC way.
+
+   Byte literals do not exist (DX.md CBOR-H1): words are written one
+   character at a time. *)
+IMPORT CBOR, Bytes, Buf, U := Bits.U64, Real := Text.Real, Unsigned := Text.Unsigned;
+
+CONST
+  Ok* = 0;
+  Implicit = 4503599627370496;   (* 2^52 *)
+
+TYPE
+  Out = RECORD used, start: INTEGER; ok: BOOLEAN END;
+
+PROCEDURE Put(VAR dst: ARRAY OF BYTE; VAR o: Out; b: INTEGER);
+BEGIN
+  IF o.ok THEN o.ok := Buf.AppendByte(dst, o.used, b) END
+END Put;
+
+PROCEDURE Put2(VAR dst: ARRAY OF BYTE; VAR o: Out; a, b: INTEGER);
+BEGIN Put(dst, o, a); Put(dst, o, b) END Put2;
+
+PROCEDURE Hex(VAR dst: ARRAY OF BYTE; VAR o: Out; v: INTEGER);
+BEGIN
+  IF v < 10 THEN Put(dst, o, ORD("0") + v) ELSE Put(dst, o, ORD("a") + v - 10) END
+END Hex;
+
+PROCEDURE Digits(VAR dst: ARRAY OF BYTE; VAR o: Out; v: UINT64);
+VAR buf: ARRAY 24 OF BYTE; n, i: INTEGER;
+BEGIN
+  n := Unsigned.FormatBytes(buf, v, 10); ASSERT(n > 0);
+  FOR i := 0 TO n - 1 DO Put(dst, o, buf[i]) END
+END Digits;
+
+(* -1 - arg; for arg = 2^64 - 1 the result -2^64 has no UINT64 spelling. *)
+PROCEDURE Negative(VAR dst: ARRAY OF BYTE; VAR o: Out; arg: UINT64);
+VAR buf: ARRAY 24 OF BYTE; n, i, carry, d: INTEGER;
+BEGIN
+  Put(dst, o, ORD("-"));
+  n := Unsigned.FormatBytes(buf, arg, 10); ASSERT(n > 0);
+  (* add one in decimal *)
+  i := n - 1; carry := 1;
+  WHILE (carry = 1) & (i >= 0) DO
+    d := buf[i] - ORD("0") + 1;
+    IF d = 10 THEN buf[i] := ORD("0") ELSE buf[i] := ORD("0") + d; carry := 0 END;
+    DEC(i)
+  END;
+  IF carry = 1 THEN Put(dst, o, ORD("1")) END;
+  FOR i := 0 TO n - 1 DO Put(dst, o, buf[i]) END
+END Negative;
+
+PROCEDURE Quoted(VAR dst: ARRAY OF BYTE; VAR o: Out; data: ARRAY OF BYTE; part: Bytes.Range);
+VAR i, b: INTEGER;
+BEGIN
+  Put(dst, o, 22H);
+  FOR i := part.start TO part.start + part.count - 1 DO
+    b := data[i];
+    IF (b = 22H) OR (b = 5CH) THEN Put2(dst, o, 5CH, b)
+    ELSIF b < 20H THEN
+      Put2(dst, o, 5CH, ORD("u")); Put2(dst, o, ORD("0"), ORD("0"));
+      Hex(dst, o, b DIV 16); Hex(dst, o, b MOD 16)
+    ELSE Put(dst, o, b)
+    END
+  END;
+  Put(dst, o, 22H)
+END Quoted;
+
+PROCEDURE HexString(VAR dst: ARRAY OF BYTE; VAR o: Out; data: ARRAY OF BYTE; part: Bytes.Range);
+VAR i: INTEGER;
+BEGIN
+  Put2(dst, o, ORD("h"), 27H);
+  FOR i := part.start TO part.start + part.count - 1 DO
+    Hex(dst, o, data[i] DIV 16); Hex(dst, o, data[i] MOD 16)
+  END;
+  Put(dst, o, 27H)
+END HexString;
+
+(* The exact REAL of a finite binary64 word (CBOR-F1 workaround). *)
+PROCEDURE ToReal(w: INTEGER): REAL;
+VAR e, frac: INTEGER; r: REAL;
+BEGIN
+  e := ASR(w, 52) MOD 2048; frac := w MOD Implicit;
+  IF e = 0 THEN r := FLT(frac); PACK(r, -1074)
+  ELSE r := FLT(frac + Implicit); PACK(r, e - 1075)
+  END;
+  IF w < 0 THEN r := -r END
+  RETURN r
+END ToReal;
+
+PROCEDURE Float(VAR dst: ARRAY OF BYTE; VAR o: Out; bits: UINT64);
+VAR w, e, frac, n, i, k, point, exp, expSign, x, nd: INTEGER;
+    text: ARRAY Real.MaxBytes OF BYTE; d: ARRAY 24 OF BYTE; neg, inExp, seenPoint: BOOLEAN;
+BEGIN
+  w := U.ToWord(bits); e := ASR(w, 52) MOD 2048; frac := w MOD Implicit; neg := w < 0;
+  IF e = 2047 THEN
+    IF frac # 0 THEN Put(dst, o, ORD("N")); Put2(dst, o, ORD("a"), ORD("N"))
+    ELSE
+      IF neg THEN Put(dst, o, ORD("-")) END;
+      Put2(dst, o, ORD("I"), ORD("n")); Put2(dst, o, ORD("f"), ORD("i"));
+      Put2(dst, o, ORD("n"), ORD("i")); Put2(dst, o, ORD("t"), ORD("y"))
+    END
+  ELSIF (e = 0) & (frac = 0) THEN
+    IF neg THEN Put(dst, o, ORD("-")) END;
+    Put2(dst, o, ORD("0"), ORD(".")); Put(dst, o, ORD("0"))
+  ELSE
+    n := Real.FormatBytes(text, ToReal(w)); ASSERT(n > 0);
+    (* read Text.Real's spelling back: digits d[0 .. nd), point after
+       point digits, exponent exp *)
+    nd := 0; point := -1; exp := 0; expSign := 1; inExp := FALSE; seenPoint := FALSE;
+    FOR i := 0 TO n - 1 DO
+      k := text[i];
+      IF k = ORD("e") THEN inExp := TRUE
+      ELSIF inExp & (k = ORD("-")) THEN expSign := -1
+      ELSIF inExp THEN exp := exp * 10 + k - ORD("0")
+      ELSIF k = ORD(".") THEN point := nd; seenPoint := TRUE
+      ELSIF (k >= ORD("0")) & (k <= ORD("9")) THEN d[nd] := k; INC(nd)
+      END
+    END;
+    IF ~seenPoint THEN point := nd END;
+    exp := exp * expSign;
+    (* strip leading and trailing zeros: value = 0.d * 10^(point + exp) *)
+    k := 0; WHILE (k < nd - 1) & (d[k] = ORD("0")) DO INC(k); DEC(point) END;
+    FOR i := k TO nd - 1 DO d[i - k] := d[i] END; nd := nd - k;
+    WHILE (nd > 1) & (d[nd - 1] = ORD("0")) DO DEC(nd) END;
+    x := point + exp - 1;   (* decimal exponent of the first digit *)
+    IF neg THEN Put(dst, o, ORD("-")) END;
+    IF (x > -7) & (x < 21) THEN
+      IF x >= 0 THEN
+        FOR i := 0 TO x DO IF i < nd THEN Put(dst, o, d[i]) ELSE Put(dst, o, ORD("0")) END END;
+        Put(dst, o, ORD("."));
+        IF nd <= x + 1 THEN Put(dst, o, ORD("0")) ELSE FOR i := x + 1 TO nd - 1 DO Put(dst, o, d[i]) END END
+      ELSE
+        Put2(dst, o, ORD("0"), ORD("."));
+        FOR i := 1 TO -x - 1 DO Put(dst, o, ORD("0")) END;
+        FOR i := 0 TO nd - 1 DO Put(dst, o, d[i]) END
+      END
+    ELSE
+      Put2(dst, o, d[0], ORD("."));
+      IF nd = 1 THEN Put(dst, o, ORD("0")) ELSE FOR i := 1 TO nd - 1 DO Put(dst, o, d[i]) END END;
+      Put(dst, o, ORD("e"));
+      IF x < 0 THEN Put(dst, o, ORD("-")); x := -x ELSE Put(dst, o, ORD("+")) END;
+      Digits(dst, o, U.FromWord(x))
+    END
+  END
+END Float;
+
+(* Render the whole input data[part] under limits (whose Sequence policy
+   allows several items) as diagnostic notation appended to dst. Returns Ok,
+   the reader's failure status (errorAt set), or CBOR.NoSpace. On failure
+   used is unchanged; bytes of dst beyond used may have been written.
+   Under Deterministic limits, scratch holds the key bytes and must have
+   CBOR.KeyScratch(limits) bytes; otherwise it is not used (any array).
+   InvalidArgument for invalid limits or a short scratch array. *)
+PROCEDURE Render*(data: ARRAY OF BYTE; part: Bytes.Range; limits: CBOR.Limits;
+                  VAR scratch: ARRAY OF BYTE;
+                  VAR dst: ARRAY OF BYTE; VAR used: INTEGER; VAR errorAt: INTEGER): INTEGER;
+VAR r: CBOR.Reader; kc: CBOR.KeyCheck; ev: CBOR.Event; o: Out;
+    status, top, roots, k, closed: INTEGER; live: Bytes.Range;
+    kind: ARRAY CBOR.MaxDepth + 1 OF INTEGER; members: ARRAY CBOR.MaxDepth + 1 OF INTEGER;
+    bits: UINT64; ok, keyed: BOOLEAN;
+BEGIN
+  errorAt := -1; keyed := CBOR.Deterministic IN limits.policy;
+  IF keyed THEN ok := CBOR.ResetKeyed(r, kc, scratch, limits) ELSE ok := CBOR.Reset(r, limits) END;
+  IF ~ok THEN status := CBOR.InvalidArgument
+  ELSIF ~Bytes.ValidRange(LEN(data), part.start, part.count) OR (used < 0) OR (used > LEN(dst)) THEN
+    status := CBOR.InvalidRange
+  ELSE
+    o.used := used; o.start := used; o.ok := TRUE; top := 0; roots := 0; live := part;
+    REPEAT
+      IF keyed THEN status := CBOR.NextKeyed(r, kc, scratch, data, live, TRUE, ev)
+      ELSE status := CBOR.Next(r, data, live, TRUE, ev)
+      END;
+      IF status = CBOR.Ready THEN
+        IF ev.kind # CBOR.Break THEN
+          (* separator, and the opening of a non-empty indefinite string *)
+          IF top = 0 THEN
+            IF roots > 0 THEN Put2(dst, o, ORD(","), 20H) END; INC(roots)
+          ELSE
+            k := top - 1;
+            IF members[k] > 0 THEN
+              IF (kind[k] = CBOR.Map) & ODD(members[k]) THEN Put2(dst, o, ORD(":"), 20H)
+              ELSE Put2(dst, o, ORD(","), 20H)
+              END
+            ELSIF (kind[k] = CBOR.ByteString) OR (kind[k] = CBOR.TextString) THEN
+              Put2(dst, o, ORD("("), ORD("_")); Put(dst, o, 20H)
+            END;
+            INC(members[k])
+          END;
+          CASE ev.kind OF
+            CBOR.Unsigned: Digits(dst, o, ev.arg)
+          | CBOR.Negative: Negative(dst, o, ev.arg)
+          | CBOR.ByteString: IF ~ev.indefinite THEN HexString(dst, o, data, ev.payload) END
+          | CBOR.TextString: IF ~ev.indefinite THEN Quoted(dst, o, data, ev.payload) END
+          | CBOR.Array: Put(dst, o, ORD("[")); IF ev.indefinite THEN Put2(dst, o, ORD("_"), 20H) END
+          | CBOR.Map: Put(dst, o, ORD("{")); IF ev.indefinite THEN Put2(dst, o, ORD("_"), 20H) END
+          | CBOR.Tag: Digits(dst, o, ev.arg); Put(dst, o, ORD("("))
+          | CBOR.Boolean:
+              IF ev.arg = U.FromWord(21) THEN Put2(dst, o, ORD("t"), ORD("r")); Put2(dst, o, ORD("u"), ORD("e"))
+              ELSE Put2(dst, o, ORD("f"), ORD("a")); Put2(dst, o, ORD("l"), ORD("s")); Put(dst, o, ORD("e"))
+              END
+          | CBOR.Null: Put2(dst, o, ORD("n"), ORD("u")); Put2(dst, o, ORD("l"), ORD("l"))
+          | CBOR.Undefined:
+              Put2(dst, o, ORD("u"), ORD("n")); Put2(dst, o, ORD("d"), ORD("e")); Put2(dst, o, ORD("f"), ORD("i"));
+              Put2(dst, o, ORD("n"), ORD("e")); Put(dst, o, ORD("d"))
+          | CBOR.Simple:
+              Put2(dst, o, ORD("s"), ORD("i")); Put2(dst, o, ORD("m"), ORD("p")); Put2(dst, o, ORD("l"), ORD("e"));
+              Put(dst, o, ORD("(")); Digits(dst, o, ev.arg); Put(dst, o, ORD(")"))
+          | CBOR.Float: ok := CBOR.AsDoubleBits(ev, bits); ASSERT(ok); Float(dst, o, bits)
+          END;
+          IF (ev.kind = CBOR.Array) OR (ev.kind = CBOR.Map) OR (ev.kind = CBOR.Tag) OR ev.indefinite THEN
+            kind[top] := ev.kind; members[top] := 0; INC(top)
+          END
+        END;
+        closed := ev.closed;
+        WHILE closed > 0 DO
+          DEC(top); DEC(closed);
+          CASE kind[top] OF
+            CBOR.Array: Put(dst, o, ORD("]"))
+          | CBOR.Map: Put(dst, o, ORD("}"))
+          | CBOR.Tag: Put(dst, o, ORD(")"))
+          | CBOR.ByteString: IF members[top] = 0 THEN Put2(dst, o, 27H, 27H); Put(dst, o, ORD("_")) ELSE Put(dst, o, ORD(")")) END
+          | CBOR.TextString: IF members[top] = 0 THEN Put2(dst, o, 22H, 22H); Put(dst, o, ORD("_")) ELSE Put(dst, o, ORD(")")) END
+          END
+        END;
+        IF ~o.ok THEN status := CBOR.NoSpace END
+      END
+    UNTIL status # CBOR.Ready;
+    IF status = CBOR.End THEN status := Ok; used := o.used
+    ELSIF status # CBOR.NoSpace THEN errorAt := CBOR.ErrorAt(r)
+    END
+  END
+  RETURN status
+END Render;
+
+END CBOR.Diag.

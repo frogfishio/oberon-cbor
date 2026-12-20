@@ -1,0 +1,39 @@
+{
+  "format": "oberon.bar/1",
+  "inputs": [
+    { "name": "rfc8949.txt", "sha256": "f1164a5b31a39350ad46abe29b83575eb933ca6c45366989c118b6b1058a214a",
+      "url": "https://www.rfc-editor.org/rfc/rfc8949.txt" }
+  ],
+  "promises": [
+    { "id": "READ", "statement": "Reads any chunks as RFC 8949 gives them, checked against an independent decoder on 1,689 inputs.",
+      "clients": ["trace", "contract"], "faults": ["reader-width", "depth"] },
+    { "id": "WRITE", "statement": "Writes the shortest form whole or not at all.",
+      "clients": ["core", "contract"], "faults": ["writer-exact"] },
+    { "id": "DOCUMENT", "statement": "Keeps a bounded document that can be searched, and says when a map is too large to search.",
+      "clients": ["core", "customer"], "faults": ["node-limit", "pairs"] },
+    { "id": "RETAIN", "statement": "A reference into storage that was reused or reset is refused, never followed.",
+      "clients": ["customer"], "faults": ["retained-stale"] }
+  ],
+  "clients": [
+    { "id": "core", "package": "tests/core", "profiles": ["debug", "optimized", "heap-free"] },
+    { "id": "contract", "package": "tests/contract", "profiles": ["debug", "optimized"], "says": "contract: all checks passed" },
+    { "id": "customer", "package": "tests/customer", "profiles": ["debug", "optimized"], "says": "customer: all checks passed" },
+    { "id": "trace", "package": "tests/trace", "profiles": ["debug", "optimized"],
+      "judge": ["sh", "tests/diff-judge.sh", "tests/run.py", "{exe}", "{inputs}/rfc8949.txt", "{scratch}/diff.json", "trace"] }
+  ],
+  "faults": [
+    { "id": "reader-width", "file": "src/CBOR/Reader.ob", "client": "trace",
+      "old": "ELSE w := 0 END", "new": "ELSE w := 8 END", "caught": {"says": "] layout input="} },
+    { "id": "depth", "file": "src/CBOR.ob", "client": "trace",
+      "old": "BEGIN RETURN r.level END Depth;", "new": "BEGIN RETURN r.depth END Depth;", "caught": {"says": "D-nested-key-dup"} },
+    { "id": "writer-exact", "file": "src/CBOR/Writer.ob", "client": "core",
+      "old": "free < count", "new": "free <= count", "caught": {"exit": 47} },
+    { "id": "node-limit", "file": "src/CBOR/Document.ob", "client": "core",
+      "old": "d.count = d.capacity", "new": "d.count >= d.capacity - 1", "caught": {"exit": 49} },
+    { "id": "pairs", "file": "src/CBOR/Document.ob", "client": "customer",
+      "old": "status := TooManyPairs; nodes[map].indexed := FALSE", "new": "status := TooManyPairs; nodes[map].indexed := TRUE", "caught": {"says": "257-pair map is kept but not indexed"} },
+    { "id": "retained-stale", "file": "src/CBOR/Retained.ob", "client": "customer",
+      "old": "IF ~Live(s, h) THEN status := D.Stale ELSE status := D.Get(d, nodes, r, n) END", "new": "IF FALSE THEN status := D.Stale ELSE status := D.Get(d, nodes, r, n) END", "caught": {"says": "retired storage: Get is Stale"} }
+  ],
+  "example": { "package": "examples", "main": "examples/Main.ob", "profile": "optimized" }
+}

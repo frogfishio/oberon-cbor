@@ -1,0 +1,240 @@
+MODULE CBOR;
+(* Bounded, heap-free CBOR (RFC 8949) reader and writer.
+
+   The reader is a resumable pull cursor: Next returns one event per call
+   from a borrowed byte array and a live Bytes.Range. It never allocates,
+   never retains the array and never returns part of an event: when the
+   head or a definite string payload is incomplete it returns NeedMore and
+   changes nothing, so the caller can compact the unread suffix, append
+   more input and call again. Every limit is checked before waiting for a
+   declared size. The contract, statuses and check order are specified in
+   docs/CONTRACT.md; the independent oracle in tests/oracle follows it.
+
+   Storage. An ordinary Reader holds only the parse state (a frame per
+   nesting level). Deterministic key checking needs the encoded bytes of
+   earlier keys, because the caller may discard input after each event:
+   that state lives in a separate KeyCheck record and a scratch array the
+   caller sizes (KeyScratch(limits) bytes) and passes to every NextKeyed
+   call. Readers that do not check key order pay nothing for it
+   (docs/READER-MEMORY.md).
+
+   This file holds the shared vocabulary. Responsibilities are split into
+   parts: CBOR/Reader.ob (events), CBOR/Values.ob (argument and float
+   access), CBOR/Writer.ob (encoder), CBOR/Keys.ob (ordered map keys). *)
+IMPORT Bytes;
+
+CONST
+  (* Statuses. Ok and Ready are the same success value. *)
+  Ok* = 0; Ready* = 0;
+  End* = 1;            (* the root (or, for a sequence, every item) is complete *)
+  NeedMore* = 2;       (* input ends inside an event; nothing changed *)
+  Truncated* = 3;      (* final input ends inside an item *)
+  Malformed* = 4;      (* not well-formed (RFC 8949 Appendix F) *)
+  Unsupported* = 5;    (* well-formed but excluded by the policy *)
+  TooLarge* = 6;       (* payload, root or key bytes beyond the limit *)
+  TooDeep* = 7;        (* more open containers, tags or strings than allowed *)
+  TooMany* = 8;        (* more events, or declared members, than allowed *)
+  InvalidText* = 9;    (* a text string is not valid UTF-8 *)
+  NotMinimal* = 10;    (* not the preferred (shortest) head or float *)
+  OutOfOrder* = 11;    (* deterministic map keys not in the required order *)
+  DuplicateKey* = 12;  (* deterministic map keys repeat *)
+  Trailing* = 13;      (* bytes after the single root *)
+  NoSpace* = 14;       (* writer: destination too small; nothing written *)
+  InvalidArgument* = 15;
+  InvalidRange* = 16;  (* caller coordinates outside the array *)
+  InvalidState* = 17;  (* reader not reset, or failed *)
+  WrongType* = 18;     (* value accessor: event of another kind *)
+
+  (* Event kinds. *)
+  Unsigned* = 0; Negative* = 1; ByteString* = 2; TextString* = 3;
+  Array* = 4; Map* = 5; Tag* = 6; Boolean* = 7; Null* = 8;
+  Undefined* = 9; Simple* = 10; Float* = 11; Break* = 12;
+
+  (* Policy flags in Limits.policy. *)
+  Strict* = 0;         (* require shortest heads *)
+  Deterministic* = 1;  (* RFC 8949 4.2.1: Strict, preferred floats, definite
+                          lengths, keys in bytewise order without repeats *)
+  LengthFirst* = 2;    (* with Deterministic: RFC 8949 4.2.3 key order *)
+  Indefinite* = 3;     (* accept indefinite lengths *)
+  Floats* = 4;         (* accept half, single and double floats *)
+  Simples* = 5;        (* accept undefined and unassigned simple values *)
+  Sequence* = 6;       (* accept a CBOR sequence (RFC 8742) *)
+  RawText* = 7;        (* skip UTF-8 validation of text strings *)
+
+  MaxDepth* = 64;      (* largest Limits.depth *)
+  MaxItems* = 1073741824;
+  MaxRoot* = 1073741824;
+  MaxKeys* = 1073741824; (* largest Limits.keys *)
+
+  (* The bounded profile of TODO.md. *)
+  DefaultDepth* = 32; DefaultItems* = 65536; DefaultPayload* = 65536;
+  DefaultRoot* = 1048576; DefaultKeys* = 1024;
+
+  (* Reader states. *)
+  Idle = 0; Running = 1; Failed = 2;
+
+TYPE
+  Limits* = RECORD
+    depth*: INTEGER;    (* open arrays, maps, tags and indefinite strings *)
+    items*: INTEGER;    (* events per root, break excluded *)
+    payload*: INTEGER;  (* bytes in one definite string or chunk *)
+    root*: INTEGER;     (* encoded bytes in one root item *)
+    keys*: INTEGER;     (* encoded bytes in one deterministic map key *)
+    policy*: SET
+  END;
+
+  (* One head and, for a definite string or chunk, its payload. Ranges are
+     coordinates in the array passed to that Next call and are valid only
+     until the caller moves or overwrites those bytes. *)
+  Event* = RECORD
+    kind*: INTEGER;
+    arg*: UINT64;       (* value, raw n of -1-n, length, count, tag number,
+                           simple value or raw float bits *)
+    width*: INTEGER;    (* argument bytes 0, 1, 2, 4 or 8 (floats 2, 4, 8) *)
+    indefinite*: BOOLEAN;  (* indefinite string, array or map start *)
+    chunk*: BOOLEAN;    (* a definite chunk of an indefinite string *)
+    depth*: INTEGER;    (* enclosing open items; 0 for a root *)
+    offset*: INTEGER;   (* stream offset of the head *)
+    size*: INTEGER;     (* head plus payload bytes *)
+    head*, payload*: Bytes.Range;
+    closed*: INTEGER;   (* containers and tags completed by this event *)
+    complete*: BOOLEAN  (* this event completes a root item *)
+  END;
+
+  Frame = RECORD
+    kind, left, started: INTEGER;
+    indefinite: BOOLEAN;
+    bignum: BOOLEAN       (* a tag 2 or 3: its content is a bignum *)
+  END;
+
+  (* Key capture for one open map (see Reader.ob). *)
+  KeyLevel = RECORD
+    keyMode: BOOLEAN;
+    keyStart, keyOffset, base, prevStart, prevLen: INTEGER
+  END;
+
+  (* Deterministic key-order state of one reader: bound to it by ResetKeyed
+     and passed with the same scratch array to every NextKeyed call. *)
+  KeyCheck* = RECORD
+    levels: ARRAY MaxDepth OF KeyLevel;
+    capTop, capDepth, capBase, capOffset: INTEGER;
+    size, serial: INTEGER   (* bound scratch length; pairing with the reader *)
+  END;
+
+  Reader* = RECORD
+    limits: Limits;
+    state, depth, items, consumed, rootStart, errorAt: INTEGER;
+    level: INTEGER;     (* depth after the last delivered event: the reader's
+                           position is (consumed, level), committed together *)
+    rootDone: BOOLEAN;
+    keyed: BOOLEAN;     (* reset with ResetKeyed: read with NextKeyed *)
+    serial: INTEGER;    (* equals the bound KeyCheck's serial *)
+    frames: ARRAY MaxDepth OF Frame
+  END;
+
+VAR
+  serials: INTEGER;     (* last serial given to a reader and its KeyCheck *)
+  (* Passed by Next for readers without Deterministic, which never read or
+     write them: one shared, never-modified instance. *)
+  unkeyed: KeyCheck;
+  noKeys: ARRAY 1 OF BYTE;
+
+(* The bounded profile: definite lengths only; integers, strings, arrays,
+   maps, tags, false, true and null; no floats; any head width accepted. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN
+  limits.depth := DefaultDepth; limits.items := DefaultItems;
+  limits.payload := DefaultPayload; limits.root := DefaultRoot;
+  limits.keys := DefaultKeys; limits.policy := {}
+END Defaults;
+
+(* Every well-formed item within the default limits (RFC 8949 generic
+   decoder, like the C library's validator without flags). *)
+PROCEDURE Full*(VAR limits: Limits);
+BEGIN
+  Defaults(limits); limits.policy := {Indefinite, Floats, Simples}
+END Full;
+
+(* RFC 8949 4.2.1 core deterministic encoding. *)
+PROCEDURE Canonical*(VAR limits: Limits);
+BEGIN
+  Defaults(limits); limits.policy := {Strict, Deterministic, Floats, Simples}
+END Canonical;
+
+PROCEDURE ValidLimits*(limits: Limits): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (limits.depth >= 1) & (limits.depth <= MaxDepth)
+    & (limits.items >= 1) & (limits.items <= MaxItems)
+    & (limits.root >= 1) & (limits.root <= MaxRoot)
+    & (limits.payload >= 0)
+    & (limits.policy - {Strict .. RawText} = {})
+    & ~((LengthFirst IN limits.policy) & ~(Deterministic IN limits.policy));
+  IF ok & (Deterministic IN limits.policy) THEN
+    ok := (limits.keys >= 1) & (limits.keys <= MaxKeys) & ~(Indefinite IN limits.policy)
+  END
+  RETURN ok
+END ValidLimits;
+
+(* Scratch bytes NextKeyed needs for these limits: the previous key of every
+   open map and the key being read, (depth + 1) * keys; 0 without
+   Deterministic. Valid limits only. *)
+PROCEDURE KeyScratch*(limits: Limits): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF Deterministic IN limits.policy THEN n := (limits.depth + 1) * limits.keys ELSE n := 0 END
+  RETURN n
+END KeyScratch;
+
+PROCEDURE Start(VAR r: Reader; limits: Limits);
+BEGIN
+  r.limits := limits;
+  IF Deterministic IN limits.policy THEN INCL(r.limits.policy, Strict) END;
+  r.state := Running; r.depth := 0; r.items := 0;
+  r.consumed := 0; r.level := 0; r.rootStart := 0; r.errorAt := -1; r.rootDone := FALSE
+END Start;
+
+(* Start a new stream read with Next. Limits with Deterministic need key
+   storage: they give FALSE here (use ResetKeyed). FALSE leaves the reader
+   idle. *)
+PROCEDURE Reset*(VAR r: Reader; limits: Limits): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := ValidLimits(limits) & ~(Deterministic IN limits.policy);
+  IF ok THEN Start(r, limits); r.keyed := FALSE ELSE r.state := Idle END
+  RETURN ok
+END Reset;
+
+(* Start a new stream read with NextKeyed, binding k and a scratch array of
+   at least KeyScratch(limits) bytes. Every NextKeyed call of this stream
+   must pass the same k and the same scratch array, unchanged in between:
+   the language cannot hold a reference to the caller's array
+   (DX.md CBOR-M2), so a different array of the same length is not
+   detected. FALSE leaves the reader idle. *)
+PROCEDURE ResetKeyed*(VAR r: Reader; VAR k: KeyCheck; scratch: ARRAY OF BYTE;
+                      limits: Limits): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := ValidLimits(limits) & (LEN(scratch) >= KeyScratch(limits));
+  IF ok THEN
+    Start(r, limits); r.keyed := TRUE;
+    INC(serials); r.serial := serials; k.serial := serials;
+    k.size := LEN(scratch); k.capTop := 0; k.capDepth := 0; k.capBase := 0; k.capOffset := 0
+  ELSE r.state := Idle
+  END
+  RETURN ok
+END ResetKeyed;
+
+(* Stream offset of the last failure, or -1. *)
+PROCEDURE ErrorAt*(r: Reader): INTEGER;
+BEGIN RETURN r.errorAt END ErrorAt;
+
+(* Bytes consumed from the stream so far. *)
+PROCEDURE Offset*(r: Reader): INTEGER;
+BEGIN RETURN r.consumed END Offset;
+
+(* Open items (arrays, maps, tags, indefinite strings). *)
+PROCEDURE Depth*(r: Reader): INTEGER;
+BEGIN RETURN r.level END Depth;
+
+END CBOR.

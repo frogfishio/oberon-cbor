@@ -1,0 +1,5 @@
+/packages/
+/build/
+/.bosun/
+/.gritpack/
+__pycache__/

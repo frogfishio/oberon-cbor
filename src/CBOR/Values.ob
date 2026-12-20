@@ -1,0 +1,170 @@
+MODULE CBOR;
+(* Argument access and exact float bit handling.
+
+   Floats are handled as raw IEEE 754 bit patterns, never as REAL: the
+   event carries the half, single or double bits in arg, AsDoubleBits
+   widens them to binary64 bits exactly (NaN payloads and signalling bits
+   kept) and the writer chooses the shortest exact width from binary64
+   bits. Converting those bits to and from a REAL is not possible with
+   the RC2 stdlib or the language without SYSTEM memory access
+   (finding CBOR-F1 in DEFECTS.md), so no REAL entry point is offered. *)
+IMPORT Bytes, Binary, Bits, U := Bits.U64;
+
+CONST Implicit = 4503599627370496; (* 2^52 *)
+
+PROCEDURE BitLength(m: INTEGER): INTEGER;
+BEGIN RETURN 64 - Bits.LeadingZeros(m) END BitLength;
+
+(* Can the binary64 pattern w be stored exactly, NaN payload included, in a
+   binary format with ebits exponent and fbits fraction bits? *)
+PROCEDURE Fits(w, ebits, fbits: INTEGER): BOOLEAN;
+VAR exp, frac, m, e, len, p, bias: INTEGER; ok: BOOLEAN;
+BEGIN
+  exp := ASR(w, 52) MOD 2048; frac := w MOD Implicit;
+  IF exp = 2047 THEN ok := frac MOD LSL(1, 52 - fbits) = 0
+  ELSIF (exp = 0) & (frac = 0) THEN ok := TRUE
+  ELSE
+    IF exp = 0 THEN m := frac; e := -1074 ELSE m := frac + Implicit; e := exp - 1075 END;
+    WHILE ~ODD(m) DO m := m DIV 2; INC(e) END;
+    len := BitLength(m); p := fbits + 1; bias := LSL(1, ebits - 1) - 1;
+    ok := (len <= p) & (e >= 1 - bias - (p - 1)) & (e + len - 1 <= bias)
+  END
+  RETURN ok
+END Fits;
+
+(* Raw half (width 2) or single (width 4) bits widened to binary64 bits. *)
+PROCEDURE Widen(width, bits: INTEGER): INTEGER;
+VAR ebits, fbits, sign, exp, frac, bias, e64, f64, len, w: INTEGER;
+BEGIN
+  IF width = 8 THEN w := bits
+  ELSE
+    IF width = 2 THEN ebits := 5; fbits := 10 ELSE ebits := 8; fbits := 23 END;
+    sign := ASR(bits, ebits + fbits) MOD 2;
+    exp := ASR(bits, fbits) MOD LSL(1, ebits); frac := bits MOD LSL(1, fbits);
+    bias := LSL(1, ebits - 1) - 1;
+    IF exp = LSL(1, ebits) - 1 THEN e64 := 2047; f64 := LSL(frac, 52 - fbits)
+    ELSIF (exp = 0) & (frac = 0) THEN e64 := 0; f64 := 0
+    ELSIF exp = 0 THEN
+      len := BitLength(frac);
+      e64 := len - bias - fbits + 1023;
+      f64 := LSL(frac - LSL(1, len - 1), 53 - len)
+    ELSE e64 := exp - bias + 1023; f64 := LSL(frac, 52 - fbits)
+    END;
+    w := LSL(e64, 52) + f64;
+    IF sign = 1 THEN w := ORD(BITS(w) + {63}) END
+  END
+  RETURN w
+END Widen;
+
+(* The narrower pattern of binary64 bits w; requires Fits(w, ebits, fbits). *)
+PROCEDURE Narrow(w, ebits, fbits: INTEGER): INTEGER;
+VAR exp, frac, m, e, len, lead, bias, f, shift, n: INTEGER;
+BEGIN
+  exp := ASR(w, 52) MOD 2048; frac := w MOD Implicit; bias := LSL(1, ebits - 1) - 1;
+  IF exp = 2047 THEN n := LSL(LSL(1, ebits) - 1, fbits) + ASR(frac, 52 - fbits)
+  ELSIF (exp = 0) & (frac = 0) THEN n := 0
+  ELSE
+    IF exp = 0 THEN m := frac; e := -1074 ELSE m := frac + Implicit; e := exp - 1075 END;
+    len := BitLength(m); lead := e + len - 1;
+    IF lead >= 1 - bias THEN
+      IF len > fbits + 1 THEN f := ASR(m, len - fbits - 1) ELSE f := LSL(m, fbits + 1 - len) END;
+      n := LSL(lead + bias, fbits) + f MOD LSL(1, fbits)
+    ELSE
+      shift := e - (1 - bias - fbits);
+      IF shift >= 0 THEN n := LSL(m, shift) ELSE n := ASR(m, -shift) END
+    END
+  END;
+  IF w < 0 THEN n := n + LSL(1, ebits + fbits) END
+  RETURN n
+END Narrow;
+
+(* Raw float bits of the given width in their preferred (shortest exact)
+   width: RFC 8949 4.1, including NaN payloads. *)
+PROCEDURE PreferredFloat(width: INTEGER; bits: UINT64): BOOLEAN;
+VAR w: INTEGER; ok: BOOLEAN;
+BEGIN
+  w := Widen(width, U.ToWord(bits));
+  IF width = 2 THEN ok := TRUE
+  ELSIF width = 4 THEN ok := ~Fits(w, 5, 10)
+  ELSE ok := ~Fits(w, 5, 10) & ~Fits(w, 8, 23)
+  END
+  RETURN ok
+END PreferredFloat;
+
+(* The binary64 bits of a Float event, exactly. *)
+PROCEDURE AsDoubleBits*(ev: Event; VAR bits: UINT64): BOOLEAN;
+BEGIN
+  IF ev.kind = Float THEN bits := U.FromWord(Widen(ev.width, U.ToWord(ev.arg))) END
+  RETURN ev.kind = Float
+END AsDoubleBits;
+
+(* An unsigned event's value. *)
+PROCEDURE AsUInt64*(ev: Event; VAR value: UINT64): BOOLEAN;
+BEGIN
+  IF ev.kind = Unsigned THEN value := ev.arg END
+  RETURN ev.kind = Unsigned
+END AsUInt64;
+
+(* An unsigned or negative event's value as INTEGER. FALSE, with value
+   unchanged, for other kinds and for values outside INTEGER: unsigned
+   above 2^63-1 and negative below -2^63 (raw n above 2^63-1). *)
+PROCEDURE AsInt*(ev: Event; VAR value: INTEGER): BOOLEAN;
+VAR k: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := ((ev.kind = Unsigned) OR (ev.kind = Negative)) & U.ToInteger(ev.arg, k);
+  IF ok THEN
+    IF ev.kind = Unsigned THEN value := k ELSE value := -1 - k END
+  END
+  RETURN ok
+END AsInt;
+
+PROCEDURE AsBool*(ev: Event; VAR value: BOOLEAN): BOOLEAN;
+BEGIN
+  IF ev.kind = Boolean THEN value := ev.arg = U.FromWord(21) END
+  RETURN ev.kind = Boolean
+END AsBool;
+
+(* A string event's payload length in bytes, or -1. *)
+PROCEDURE Length*(ev: Event): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := -1;
+  IF ((ev.kind = ByteString) OR (ev.kind = TextString)) & ~ev.indefinite THEN n := ev.payload.count END
+  RETURN n
+END Length;
+
+(* Read one complete, shortest-form unsigned integer item from remaining
+   (Residiuum P5). NeedMore leaves everything unchanged. WrongType for any
+   other well-formed head, Malformed for reserved or indefinite additional
+   information, NotMinimal for a longer head than necessary. *)
+PROCEDURE ReadUInt64*(data: ARRAY OF BYTE; VAR remaining: Bytes.Range;
+                      VAR value: UINT64): INTEGER;
+VAR status, ib, major, ai, width: INTEGER; part: Bytes.Range; v: INTEGER; u: UINT64;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(data), remaining.start, remaining.count) THEN status := InvalidRange
+  ELSIF remaining.count = 0 THEN status := NeedMore
+  ELSE
+    ib := data[remaining.start]; major := ib DIV 32; ai := ib MOD 32;
+    IF (ai >= 28) & (ai <= 30) THEN status := Malformed
+    ELSIF major # 0 THEN status := WrongType
+    ELSIF ai = 31 THEN status := Malformed
+    ELSE
+      IF ai < 24 THEN width := 0 ELSIF ai = 24 THEN width := 1 ELSIF ai = 25 THEN width := 2
+      ELSIF ai = 26 THEN width := 4 ELSE width := 8 END;
+      part := remaining; part.start := part.start + 1; part.count := part.count - 1;
+      IF width = 0 THEN status := Binary.Ready; u := U.FromWord(ai)
+      ELSIF width = 1 THEN status := Binary.TakeU8(data, part, v); u := U.FromWord(v)
+      ELSIF width = 2 THEN status := Binary.TakeU16BE(data, part, v); u := U.FromWord(v)
+      ELSIF width = 4 THEN status := Binary.TakeU32BE(data, part, v); u := U.FromWord(v)
+      ELSE status := Binary.TakeU64BE(data, part, u)
+      END;
+      IF status = Binary.NeedMore THEN status := NeedMore
+      ELSIF ~MinimalHead(width, u) THEN status := NotMinimal
+      ELSE value := u; remaining := part; status := Ready
+      END
+    END
+  END
+  RETURN status
+END ReadUInt64;
+
+END CBOR.

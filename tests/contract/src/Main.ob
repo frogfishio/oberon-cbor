@@ -1,0 +1,118 @@
+MODULE Main;
+(* Stage 1 external contract, written against the public API only.
+   Fixture (RFC 8949 diagnostic notation):
+     {1: {"u": 18446744073709551615, "t": "Zoë", "b": h'610062', "a": [1, [2, 3]]}}
+   Expected bytes come from tests/oracle (independent encoder), not from
+   this package. The client
+   1. decodes the 34 bytes arriving in 5-byte fragments through a 16-byte
+      scratch buffer (compact and reoffer the unread suffix on NeedMore),
+   2. inspects "u" (UINT64 maximum, not representable as INTEGER),
+   3. re-encodes every event, replacing "u" by u - 1, and compares with the
+      oracle's bytes; re-encodes unchanged and compares with the input,
+   4. rejects the 33-byte truncated variant with Truncated at offset 33,
+   5. checks that a too-small destination leaves its bytes untouched. *)
+IMPORT CBOR, Bytes, U := Bits.U64, C := IO.Console, Text;
+
+CONST
+  Input = "a101a461751bffffffffffffffff6174645a6fc3ab61624361006261618201820203";
+  Edited = "a101a461751bfffffffffffffffe6174645a6fc3ab61624361006261618201820203";
+  Fragment = 5;
+
+VAR failures: INTEGER;
+
+PROCEDURE Check(ok: BOOLEAN; what: STRING);
+VAR ignored: INTEGER;
+BEGIN
+  IF ok THEN ignored := C.PrintLine("ok   " + what)
+  ELSE INC(failures); ignored := C.PrintLine("FAIL " + what)
+  END
+END Check;
+
+PROCEDURE Nibble(ch: CHAR): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF (ch >= "0") & (ch <= "9") THEN n := ORD(ch) - ORD("0") ELSE n := ORD(ch) - ORD("a") + 10 END
+  RETURN n
+END Nibble;
+
+PROCEDURE FromHex(hex: STRING; VAR dst: ARRAY OF BYTE): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(hex) DIV 2 - 1 DO
+    dst[i] := Nibble(hex[2 * i]) * 16 + Nibble(hex[2 * i + 1])
+  END
+  RETURN LEN(hex) DIV 2
+END FromHex;
+
+(* Decode src[0 .. n) through a small scratch buffer, Fragment bytes at a
+   time. Re-encode into out, replacing the value that follows key "u" by
+   value - 1 when edit is set. Returns the final status. *)
+PROCEDURE Decode(src: ARRAY OF BYTE; n: INTEGER; edit: BOOLEAN;
+                 VAR out: ARRAY OF BYTE; VAR used: INTEGER;
+                 VAR u: UINT64; VAR errorAt: INTEGER): INTEGER;
+VAR r: CBOR.Reader; limits: CBOR.Limits; ev: CBOR.Event;
+    scratch: ARRAY 16 OF BYTE; live: Bytes.Range;
+    fed, status, wrote, k: INTEGER; ok, final, afterU: BOOLEAN; key: ARRAY 1 OF BYTE;
+BEGIN
+  CBOR.Defaults(limits); ok := CBOR.Reset(r, limits); ASSERT(ok);
+  live.start := 0; live.count := 0; fed := 0; used := 0; afterU := FALSE;
+  key[0] := ORD("u");
+  REPEAT
+    status := CBOR.Next(r, scratch, live, fed = n, ev);
+    IF status = CBOR.NeedMore THEN
+      (* compact the unread suffix to the front, then append a fragment *)
+      ok := Bytes.Move(scratch, live.start, live.count, 0); ASSERT(ok);
+      live.start := 0;
+      k := 0;
+      WHILE (k < Fragment) & (fed < n) & (live.count < LEN(scratch)) DO
+        scratch[live.count] := src[fed]; INC(live.count); INC(fed); INC(k)
+      END
+    ELSIF status = CBOR.Ready THEN
+      IF afterU & CBOR.AsUInt64(ev, u) & edit THEN
+        wrote := CBOR.WriteUInt64(out, used, U.WrapSubtract(u, U.FromWord(1)))
+      ELSE wrote := CBOR.WriteEvent(out, used, scratch, ev)
+      END;
+      ASSERT(wrote = CBOR.Ok);
+      afterU := (ev.kind = CBOR.TextString) & (ev.depth = 2) & (ev.payload.count = 1)
+                & (scratch[ev.payload.start] = key[0])
+    END;
+    final := fed = n
+  UNTIL (status # CBOR.Ready) & (status # CBOR.NeedMore);
+  errorAt := CBOR.ErrorAt(r)
+  RETURN status
+END Decode;
+
+PROCEDURE Same(a: ARRAY OF BYTE; an: INTEGER; b: ARRAY OF BYTE; bn: INTEGER): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := an = bn; i := 0;
+  WHILE same & (i < an) DO same := a[i] = b[i]; INC(i) END
+  RETURN same
+END Same;
+
+PROCEDURE main*(): INTEGER;
+VAR input, edited, out: ARRAY 64 OF BYTE; small: ARRAY 4 OF BYTE;
+    n, m, used, status, errorAt, asInt, i, smallUsed: INTEGER; u: UINT64; ev: CBOR.Event;
+    ok: BOOLEAN;
+BEGIN
+  n := FromHex(Input, input); m := FromHex(Edited, edited);
+  status := Decode(input, n, FALSE, out, used, u, errorAt);
+  Check(status = CBOR.End, "fragmented decode ends cleanly");
+  Check(u = U.Max, "field u is the UINT64 maximum");
+  ev.kind := CBOR.Unsigned; ev.arg := u;
+  Check(~CBOR.AsInt(ev, asInt), "AsInt refuses 2^64-1");
+  Check(Same(out, used, input, n), "unchanged re-encoding equals the input");
+  status := Decode(input, n, TRUE, out, used, u, errorAt);
+  Check((status = CBOR.End) & Same(out, used, edited, m), "edited re-encoding equals the oracle bytes");
+  status := Decode(input, n - 1, FALSE, out, used, u, errorAt);
+  Check((status = CBOR.Truncated) & (errorAt = 33), "33-byte variant is Truncated at 33");
+  FOR i := 0 TO 3 DO small[i] := 0A5H END;
+  smallUsed := 0;
+  status := CBOR.WriteUInt64(small, smallUsed, U.Max);
+  ok := (status = CBOR.NoSpace) & (smallUsed = 0);
+  FOR i := 0 TO 3 DO ok := ok & (small[i] = 0A5H) END;
+  Check(ok, "NoSpace leaves a short destination untouched");
+  IF failures = 0 THEN ok := C.PrintLine("contract: all checks passed") = 0 END
+  RETURN failures
+END main;
+END Main.

@@ -1,0 +1,179 @@
+MODULE CBOR.Retained;
+(* An arena-retained CBOR.Document. Each event's exact bytes are written into
+   one Arena block reserved at Begin, so the reader's scratch buffer can be
+   compacted and reused while the document is built. The document survives
+   until the block is retired (Arena.Rewind, Reset or Release); after that
+   every access returns Document.Stale.
+
+   Costs this layer cannot avoid with RC2 (DX.md CBOR-A1, CBOR-A2):
+   * Arena blocks can be read only by copying out, so a text-key lookup
+     copies each candidate key into a local buffer before comparing, and
+     the duplicate check copies both keys of every compared pair.
+   * The block size must be chosen before the root's length is known and
+     cannot be trimmed afterwards; the unused tail stays allocated until
+     the arena is rewound.
+   * Arena allocates with NEW, so this module needs a heap; the heap-free
+     CBOR and CBOR.Document modules do not import it. *)
+IMPORT CBOR, D := CBOR.Document, Arena, Bytes;
+
+CONST
+  KeyBytes* = 1024;    (* text keys longer than this are not indexed *)
+  Ok* = 0;
+
+TYPE
+  Store* = RECORD block: Arena.Block; reserved: INTEGER END;
+
+VAR left, right: ARRAY KeyBytes OF BYTE;  (* copy-out buffers *)
+
+(* Start a retained document with room for reserve root bytes. *)
+PROCEDURE Begin*(VAR d: D.Doc; VAR nodes: ARRAY OF D.Node; VAR s: Store;
+                 VAR h: Arena.Handle; reserve: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Arena.Alloc(h, reserve, s.block);
+  IF status = Arena.Ok THEN
+    s.reserved := reserve;
+    IF D.Begin(d, nodes, D.Retained) THEN status := Ok ELSE status := D.InvalidState END
+  ELSIF status = Arena.Full THEN status := D.StorageFull
+  ELSE status := D.InvalidState
+  END
+  RETURN status
+END Begin;
+
+PROCEDURE Live(s: Store; h: Arena.Handle): BOOLEAN;
+BEGIN RETURN Arena.Length(h, s.block) = s.reserved END Live;
+
+(* Copy a node's payload into buf; FALSE if longer than buf. *)
+PROCEDURE Load(h: Arena.Handle; s: Store; n: D.Node; VAR buf: ARRAY OF BYTE): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := n.payload.count <= LEN(buf);
+  IF ok THEN ok := Arena.CopyOut(h, s.block, n.payload.start, n.payload.count, buf, 0) = Arena.Ok END
+  RETURN ok
+END Load;
+
+PROCEDURE SameKey(h: Arena.Handle; s: Store; a, b: D.Node): BOOLEAN;
+VAR same, ok: BOOLEAN; r: Bytes.Range;
+BEGIN
+  same := FALSE;
+  IF a.kind = b.kind THEN
+    IF (a.kind = CBOR.Unsigned) OR (a.kind = CBOR.Negative) THEN same := a.arg = b.arg
+    ELSIF a.payload.count = b.payload.count THEN
+      ok := Load(h, s, a, left) & Load(h, s, b, right); ASSERT(ok);
+      r.start := 0; r.count := a.payload.count;
+      ok := Bytes.EqualRange(left, r, right, r, same); ASSERT(ok)
+    END
+  END
+  RETURN same
+END SameKey;
+
+(* Duplicate check of every map, copying text keys out of the arena. *)
+PROCEDURE CheckMaps(VAR nodes: ARRAY OF D.Node; count: INTEGER; h: Arena.Handle; s: Store): INTEGER;
+VAR status, m, k, j: INTEGER;
+BEGIN
+  status := Ok; m := 0;
+  WHILE (status = Ok) & (m < count) DO
+    IF nodes[m].kind = CBOR.Map THEN
+      nodes[m].indexed := nodes[m].count DIV 2 <= D.MaxPairs;
+      k := nodes[m].first;
+      WHILE nodes[m].indexed & (k >= 0) DO
+        nodes[m].indexed := ~nodes[k].indefinite & ((nodes[k].kind = CBOR.Unsigned)
+          OR (nodes[k].kind = CBOR.Negative)
+          OR (nodes[k].kind = CBOR.TextString) & (nodes[k].payload.count <= KeyBytes));
+        k := nodes[nodes[k].next].next
+      END;
+      IF nodes[m].indexed THEN
+        k := nodes[m].first;
+        WHILE (status = Ok) & (k >= 0) DO
+          j := nodes[nodes[k].next].next;
+          WHILE (status = Ok) & (j >= 0) DO
+            IF SameKey(h, s, nodes[k], nodes[j]) THEN status := D.DuplicateKey END;
+            j := nodes[nodes[j].next].next
+          END;
+          k := nodes[nodes[k].next].next
+        END
+      END
+    END;
+    INC(m)
+  END
+  RETURN status
+END CheckMaps;
+
+(* Add one reader event; data is the array the event was read from. *)
+PROCEDURE Add*(VAR d: D.Doc; VAR nodes: ARRAY OF D.Node; s: Store; VAR h: Arena.Handle;
+               data: ARRAY OF BYTE; ev: CBOR.Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~Live(s, h) THEN status := D.Stale
+  ELSIF d.length + ev.size > s.reserved THEN status := D.StorageFull; D.Complete(d, FALSE)
+  ELSE
+    status := Arena.Write(h, s.block, d.length, data, ev.head.start, ev.size);
+    IF status # Arena.Ok THEN status := D.InvalidRange; D.Complete(d, FALSE)
+    ELSE
+      status := D.Add(d, nodes, data, ev);
+      IF (status = Ok) & ev.complete THEN
+        status := CheckMaps(nodes, D.Count(d), h, s);
+        D.Complete(d, status = Ok)
+      END
+    END
+  END
+  RETURN status
+END Add;
+
+(* Value of text key (key[part]) in a map, comparing each candidate after
+   copying it out of the arena. *)
+PROCEDURE FindText*(d: D.Doc; VAR nodes: ARRAY OF D.Node; s: Store; h: Arena.Handle; map: D.Ref;
+                    key: ARRAY OF BYTE; part: Bytes.Range; VAR value: D.Ref): INTEGER;
+VAR status, st: INTEGER; k, v: D.Ref; n, m: D.Node; same, ok: BOOLEAN; r: Bytes.Range;
+BEGIN
+  status := D.Get(d, nodes, map, m);
+  IF ~Live(s, h) THEN status := D.Stale
+  ELSIF status # Ok THEN
+  ELSIF m.kind # CBOR.Map THEN status := D.NotMap
+  ELSIF ~m.indexed THEN status := D.NotIndexed
+  ELSIF ~Bytes.ValidRange(LEN(key), part.start, part.count) THEN status := D.InvalidRange
+  ELSE
+    status := D.Missing; st := D.First(d, nodes, map, k);
+    WHILE (status = D.Missing) & (st = Ok) DO
+      st := D.Get(d, nodes, k, n); ASSERT(st = Ok);
+      st := D.NextSibling(d, nodes, k, v); ASSERT(st = Ok);
+      IF (n.kind = CBOR.TextString) & (n.payload.count = part.count) THEN
+        ok := Load(h, s, n, left); ASSERT(ok);
+        r.start := 0; r.count := part.count;
+        ok := Bytes.EqualRange(left, r, key, part, same); ASSERT(ok);
+        IF same THEN value := v; status := Ok END
+      END;
+      IF status = D.Missing THEN st := D.NextSibling(d, nodes, v, k) END
+    END
+  END
+  RETURN status
+END FindText;
+
+(* Append the exact original bytes of node r to dst (Buf rules). *)
+PROCEDURE CopySpan*(d: D.Doc; VAR nodes: ARRAY OF D.Node; s: Store; h: Arena.Handle; r: D.Ref;
+                    VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR status: INTEGER; n: D.Node;
+BEGIN
+  status := D.Get(d, nodes, r, n);
+  IF ~Live(s, h) THEN status := D.Stale
+  ELSIF status = Ok THEN
+    IF (used < 0) OR (used > LEN(dst)) THEN status := D.InvalidRange
+    ELSIF LEN(dst) - used < n.span.count THEN status := CBOR.NoSpace
+    ELSIF Arena.CopyOut(h, s.block, n.span.start, n.span.count, dst, used) = Arena.Ok THEN
+      INC(used, n.span.count)
+    ELSE status := D.Stale
+    END
+  END
+  RETURN status
+END CopySpan;
+
+(* Like Document.Get, but also stale once the storage is retired. *)
+PROCEDURE Get*(d: D.Doc; VAR nodes: ARRAY OF D.Node; s: Store; h: Arena.Handle; r: D.Ref;
+               VAR n: D.Node): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~Live(s, h) THEN status := D.Stale ELSE status := D.Get(d, nodes, r, n) END
+  RETURN status
+END Get;
+
+END CBOR.Retained.

@@ -1,0 +1,14 @@
+[package]
+name = "@oberon/cbor"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Bounded, heap-free CBOR (RFC 8949) reader and writer with an owned document index, for Oberon-07z."
+keywords = ["oberon", "oberon-07z", "cbor", "rfc8949"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LICENSE"]
+
+[dependencies]
+"@oberon/stdlib" = "=1.0.0"
