@@ -62,5 +62,3 @@ python3 benchmarks/corpus.py corpus.cbor 4000
 python3 benchmarks/run.py --corpus corpus.cbor --reps 31 --out results.json \
     oberon=PATH/TO/bench c=PATH/TO/c-bench
 ```
-
-Results and their identities are in QUALIFICATION.md.

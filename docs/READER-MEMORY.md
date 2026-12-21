@@ -130,8 +130,7 @@ Not built. Each of three RC2 Arena gaps defeats it on its own:
   D4's scratch, but on the heap, with an `Arena.Write` per captured event.
 
 D2 becomes a real option only with an Arena over caller storage that has
-in-place compare and growable blocks. That is the same capability that
-QUALIFICATION.md item 2 asks for.
+in-place compare and growable blocks.
 
 ### D3: separate deterministic reader
 

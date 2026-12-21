@@ -1,7 +1,7 @@
 # DX findings: building CBOR on RC2
 
 Every entry describes `@oberon/stdlib` 1.0.0-rc.2 (RC2, capsule
-`25984df6…`) and the pinned toolchain in QUALIFICATION.md. RC2 is not yet
+`25984df6…`) and the toolchain pinned for that work. RC2 is not yet
 accepted, so these findings say where it stands now; they do not ask to
 reopen the freeze.
 
@@ -289,7 +289,7 @@ bypassed (`NATIVE_LIGHT=1`), some after the 00:25 cutoff. They are
 **withdrawn**, not corrected. The exact capacities came from a binary search
 driven by those runs, and that output is invalid. The qualitative results
 stand: the error messages and the `rt_local_alloc` call in the IR. They will
-be replaced by a gated run (`E/tools/mem.sh`). See QUALIFICATION.md §6.
+be replaced by a gated run (`E/tools/mem.sh`).
 
 - `SYSTEM.SIZE(CBOR.Reader)` is refused ("expected a bit-complete type"),
   so a program cannot ask how big a library record is.
