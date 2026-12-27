@@ -7,5 +7,5 @@ description = "Benchmark client: scan, encode, tree, lookup, serialize."
 files = ["src/**"]
 
 [dependencies]
-"@oberon/cbor" = "1.0.0"
-"@oberon/stdlib" = "=1.0.0"
+"@oberon/cbor" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"

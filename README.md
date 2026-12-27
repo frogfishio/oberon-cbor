@@ -51,8 +51,8 @@ export PATH="$HOME/.frogfish/gritpack/bin:$PATH"
 gritpack install oberon
 oberon new demo
 cd demo
-gritpack add @oberon/cbor '=1.0.0'
-gritpack add @oberon/stdlib '=1.0.0'
+gritpack add @oberon/cbor 1.0.1
+gritpack add @oberon/stdlib 1.0.0
 ```
 
 Then put the program above in `src/main.ob` and run it with `oberon run`. You need Oberon 1.2.0 or later.

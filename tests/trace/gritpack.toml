@@ -7,5 +7,5 @@ description = "Compares the library with a second reader written from RFC 8949."
 files = ["src/**"]
 
 [dependencies]
-"@oberon/cbor" = "=1.0.0"
-"@oberon/stdlib" = "=1.0.0"
+"@oberon/cbor" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"

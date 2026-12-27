@@ -7,5 +7,5 @@ description = "CBOR.Document: reading, writing and changing a document as one va
 files = ["src/**"]
 
 [dependencies]
-"@oberon/cbor" = "=1.0.0"
-"@oberon/stdlib" = "=1.0.0"
+"@oberon/cbor" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"

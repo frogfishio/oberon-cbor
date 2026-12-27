@@ -7,5 +7,5 @@ description = "A client of module CBOR, written against its public names only."
 files = ["src/**"]
 
 [dependencies]
-"@oberon/cbor" = "=1.0.0"
-"@oberon/stdlib" = "=1.0.0"
+"@oberon/cbor" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"
