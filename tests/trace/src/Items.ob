@@ -1,0 +1,151 @@
+MODULE Items;
+(* CBOR data built by hand and at random, in the preferred form of RFC 8949. *)
+IMPORT M := Model, T := Twister, Bytes, Managed := Bytes.Managed, Text;
+
+CONST Most = 5;
+
+VAR rnd: T.State;
+
+PROCEDURE Seed*(seed: INTEGER);
+BEGIN T.Seed(rnd, seed)
+END Seed;
+
+(* Hexadecimal, blanks allowed. *)
+PROCEDURE Hex*(s: STRING): BYTES;
+VAR b: ARRAY 512 OF BYTE; i, n, digit: INTEGER; value: BYTES;
+BEGIN
+  n := 0;
+  FOR i := 0 TO LEN(s) - 1 DO
+    IF s[i] # " " THEN
+      digit := ORD(s[i]) - 48; IF digit > 9 THEN DEC(digit, 39) END;
+      IF ODD(n) THEN b[n DIV 2] := b[n DIV 2] * 16 + digit ELSE b[n DIV 2] := digit END; INC(n)
+    END
+  END;
+  ASSERT(~ODD(n)); ASSERT(Managed.Freeze(b, n DIV 2, value) = Managed.Ok)
+RETURN value
+END Hex;
+
+(* A number of so many bytes after a first byte, the highest first. *)
+PROCEDURE Wide*(first, n, width: INTEGER): BYTES;
+VAR b: ARRAY 9 OF BYTE; i: INTEGER; value: BYTES;
+BEGIN
+  b[0] := first; FOR i := 1 TO width DO b[i] := ASR(n, 8 * (width - i)) MOD 256 END;
+  ASSERT(Managed.Freeze(b, width + 1, value) = Managed.Ok)
+RETURN value
+END Wide;
+
+(* The shortest head. n is the 64 bits of a number without sign. *)
+PROCEDURE Head*(major, n: INTEGER): BYTES;
+VAR value: BYTES;
+BEGIN
+  IF (n < 0) OR (n >= 100000000H) THEN value := Wide(32 * major + 27, n, 8) ELSIF n >= 65536 THEN value := Wide(32 * major + 26, n, 4)
+  ELSIF n >= 256 THEN value := Wide(32 * major + 25, n, 2) ELSIF n >= 24 THEN value := Wide(32 * major + 24, n, 1) ELSE value := Wide(32 * major + n, 0, 0)
+  END
+RETURN value
+END Head;
+
+PROCEDURE Str*(s: STRING): BYTES;
+VAR raw: BYTES;
+BEGIN raw := Text.Encode(s)
+RETURN Head(3, LEN(raw)) + raw
+END Str;
+
+(* So many equal bytes. *)
+PROCEDURE Run*(byte, count: INTEGER): BYTES;
+VAR b: ARRAY 5000 OF BYTE; i: INTEGER; value: BYTES;
+BEGIN FOR i := 0 TO count - 1 DO b[i] := byte END; ASSERT(Managed.Freeze(b, count, value) = Managed.Ok)
+RETURN value
+END Run;
+
+PROCEDURE Float(bits: INTEGER): BYTES;
+VAR short: INTEGER; value: BYTES;
+BEGIN
+  IF M.Narrow(bits, 2, short) THEN value := Wide(0F9H, short, 2) ELSIF M.Narrow(bits, 4, short) THEN value := Wide(0FAH, short, 4) ELSE value := Wide(0FBH, bits, 8) END
+RETURN value
+END Float;
+
+PROCEDURE Before(a, b: BYTES; lengthFirst: BOOLEAN): BOOLEAN;
+VAR i: INTEGER; before: BOOLEAN;
+BEGIN
+  i := 0; WHILE (i < LEN(a)) & (i < LEN(b)) & (a[i] = b[i]) DO INC(i) END;
+  IF lengthFirst & (LEN(a) # LEN(b)) OR (i = LEN(a)) OR (i = LEN(b)) THEN before := LEN(a) < LEN(b) ELSE before := a[i] < b[i] END
+RETURN before
+END Before;
+
+(* A map with its keys in order. *)
+PROCEDURE Map*(VAR keys, values: ARRAY OF BYTES; count: INTEGER; lengthFirst: BOOLEAN): BYTES;
+VAR i, k: INTEGER; key, value, all: BYTES;
+BEGIN
+  FOR i := 1 TO count - 1 DO
+    key := keys[i]; value := values[i]; k := i;
+    WHILE (k > 0) & Before(key, keys[k - 1], lengthFirst) DO keys[k] := keys[k - 1]; values[k] := values[k - 1]; DEC(k) END;
+    keys[k] := key; values[k] := value
+  END;
+  all := Head(5, count); FOR i := 0 TO count - 1 DO all := all + keys[i] + values[i] END
+RETURN all
+END Map;
+
+PROCEDURE Pick*(count: INTEGER): INTEGER;
+BEGIN RETURN T.Range(rnd, 0, count)
+END Pick;
+
+PROCEDURE Any64(): INTEGER;
+VAR low, high: INTEGER; again: BOOLEAN;
+BEGIN REPEAT low := T.Bits(rnd, 32); high := T.Bits(rnd, 32); again := T.Bits(rnd, 1) = 1 UNTIL ~again
+RETURN ORD(BITS(LSL(high, 32)) + BITS(low))
+END Any64;
+
+(* A random item, nested at most five deep. *)
+PROCEDURE Random*(depth: INTEGER): BYTES;
+CONST Letters = "aZ0\u{fc}\u{6c34}\u{10151}\0";
+VAR kind, n, i, k, count: INTEGER; all, key, value: BYTES; keys, values: ARRAY Most OF BYTES; text: STRING;
+BEGIN
+  IF depth < 4 THEN kind := Pick(9) ELSE kind := Pick(6) END;
+  CASE kind OF
+    0:
+      n := Any64();
+      CASE Pick(11) OF
+        0: n := 0 | 1: n := 1 | 2: n := 23 | 3: n := 24 | 4: n := 255 | 5: n := 256 | 6: n := 65535 | 7: n := 65536 | 8: n := 100000000H | 9: n := -1 | 10:
+      END;
+      all := Head(0, n)
+  | 1: n := Any64(); CASE Pick(6) OF 0: n := 0 | 1: n := 23 | 2: n := 24 | 3: n := 255 | 4: n := 65536 | 5: END; all := Head(1, n)
+  | 2:
+      CASE Pick(5) OF 0: n := 0 | 1: n := 1 | 2: n := 5 | 3: n := 24 | 4: n := 30 END; all := Head(2, n);
+      FOR i := 1 TO n DO all := all + Run(Pick(256), 1) END
+  | 3: CASE Pick(4) OF 0: n := 0 | 1: n := 1 | 2: n := 4 | 3: n := 13 END; FOR i := 1 TO n DO text := text + STR(Letters[Pick(7)]) END; all := Str(text)
+  | 4: CASE Pick(3) OF 0: n := 0F5H | 1: n := 0F4H | 2: n := 0F6H END; all := Run(n, 1)
+  | 5:
+      CASE Pick(9) OF
+        0: n := 0 | 1: n := ORD({63}) | 2: n := 3FF8000000000000H | 3: n := 7E37E43C8800759CH | 4: n := 3FB999999999999AH | 5: n := 40EFFC0000000000H
+      | 6: n := 3E70000000000000H | 7: n := 7FF0000000000000H | 8: n := 40F86A0000000000H
+      END;
+      all := Float(n)
+  | 6: n := Pick(5); all := Head(4, n); FOR i := 1 TO n DO all := all + Random(depth + 1) END
+  | 7:
+      n := Pick(5); count := 0;
+      FOR i := 1 TO n DO
+        kind := Pick(100); k := Pick(100); IF Pick(2) = 0 THEN key := Head(0, kind) ELSE key := Str("k" + Text.FromInt(k)) END; value := Random(depth + 1);
+        k := 0; WHILE (k < count) & (keys[k] # key) DO INC(k) END; keys[k] := key; values[k] := value; IF k = count THEN INC(count) END
+      END;
+      all := Map(keys, values, count, FALSE)
+  | 8:
+      CASE Pick(6) OF 0: n := 0 | 1: n := 1 | 2: n := 2 | 3: n := 24 | 4: n := 55799 | 5: n := 10000000000H END;
+      all := Head(6, n); all := all + Random(depth + 1)
+  END
+RETURN all
+END Random;
+
+(* The same bytes, with one or two changed. *)
+PROCEDURE Damaged*(input: BYTES): BYTES;
+VAR b: ARRAY 20000 OF BYTE; part: Bytes.Range; i, count, byte: INTEGER; value: BYTES;
+BEGIN
+  part.start := 0; part.count := LEN(input); ASSERT(Managed.CopyFrom(input, part, b, 0)); count := 1 + Pick(2);
+  FOR i := 1 TO count DO byte := Pick(256); b[Pick(LEN(input))] := byte END; ASSERT(Managed.Freeze(b, LEN(input), value) = Managed.Ok)
+RETURN value
+END Damaged;
+
+(* TRUE seven times in ten. *)
+PROCEDURE Often*(): BOOLEAN;
+BEGIN RETURN T.Fraction(rnd) < 0.7
+END Often;
+END Items.

@@ -1,0 +1,310 @@
+MODULE Model;
+(* A second CBOR reader, written from RFC 8949 and docs/CONTRACT.md and not from the library, with which it
+   shares nothing. It is a recursive descent over the whole input, where the library is a machine that takes
+   the input in pieces. For an input and a policy it gives the events that the contract requires, where
+   each lies, how deep it is and what it closes, and how and where reading ends. *)
+IMPORT Text;
+
+CONST Deepest = 70; Most* = 6000;
+
+TYPE
+  (* The policy by its name, with limits: "bounded", "strict", "full", "det", "detlf" or "seq", and then
+     ",depth=N", ",items=N", ",payload=N", ",root=N" and ",keys=N". *)
+  Policy* = RECORD
+    indefinite, floats, simples, strict, sorted, lengthFirst, sequence: BOOLEAN;
+    depth, items, payload, root, keys: INTEGER
+  END;
+  (* arg: the number of the head, its 64 bits. at, size: the bytes of the event. *)
+  Event* = RECORD
+    major*, info*, arg*, at*, size*, width*, depth*, closed*: INTEGER; complete*, stop*: BOOLEAN
+  END;
+
+VAR
+  events*: ARRAY Most OF Event; count*: INTEGER;
+  status*: STRING; errorAt*: INTEGER;            (* "End" when all is well *)
+  data: BYTES; n: INTEGER; p: Policy;
+  pos, items, depth, start: INTEGER; stopped: BOOLEAN;
+  keys: ARRAY Deepest OF INTEGER; open: INTEGER;  (* where the keys begin that are being read, the outermost first *)
+
+PROCEDURE Named*(spec: STRING; VAR p: Policy);
+VAR i, value, end: INTEGER; name, word: STRING; key: CHAR;
+BEGIN
+  end := Text.FindFrom(spec, ",", 0); IF end < 0 THEN end := LEN(spec) END; ASSERT(Text.Substr(spec, 0, end, name));
+  p.depth := 32; p.items := 65536; p.payload := 65536; p.root := 1048576; p.keys := 1024;
+  p.sequence := name = "seq"; p.lengthFirst := name = "detlf"; p.sorted := p.lengthFirst OR (name = "det"); p.strict := p.sorted OR (name = "strict");
+  p.indefinite := p.sequence OR (name = "full"); p.floats := p.sorted OR p.indefinite; p.simples := p.floats;
+  ASSERT(p.simples OR p.strict OR (name = "bounded")); i := end;
+  WHILE i < LEN(spec) DO
+    key := spec[i + 1]; end := Text.FindFrom(spec, "=", i); value := 0; i := end + 1;
+    WHILE (i < LEN(spec)) & (spec[i] # ",") DO value := 10 * value + ORD(spec[i]) - 48; INC(i) END;
+    IF key = "d" THEN p.depth := value ELSIF key = "i" THEN p.items := value ELSIF key = "p" THEN p.payload := value
+    ELSIF key = "r" THEN p.root := value ELSE ASSERT(key = "k"); p.keys := value
+    END
+  END
+END Named;
+
+PROCEDURE Stop(why: STRING; at: INTEGER);
+BEGIN IF ~stopped THEN stopped := TRUE; status := why; errorAt := at END
+END Stop;
+
+(* a > b, both without sign. *)
+PROCEDURE Above*(a, b: INTEGER): BOOLEAN;
+RETURN (a < 0) & (b >= 0) OR ((a < 0) = (b < 0)) & (a > b)
+END Above;
+
+(* ---- floats ---- *)
+
+PROCEDURE BitLength(x: INTEGER): INTEGER;
+VAR k: INTEGER;
+BEGIN k := 0; WHILE x > 0 DO x := x DIV 2; INC(k) END
+RETURN k
+END BitLength;
+
+(* The 64 bits of a double with the value of a float of 2, 4 or 8 bytes. A NaN keeps its payload. *)
+PROCEDURE Widen*(bits, width: INTEGER): INTEGER;
+VAR exponents, fractions, sign, e, f, shift, bias, wide: INTEGER;
+BEGIN
+  IF width = 8 THEN wide := bits
+  ELSE
+    IF width = 2 THEN exponents := 5; fractions := 10 ELSE exponents := 8; fractions := 23 END;
+    sign := bits DIV LSL(1, exponents + fractions); e := bits DIV LSL(1, fractions) MOD LSL(1, exponents); f := bits MOD LSL(1, fractions);
+    bias := LSL(1, exponents - 1) - 1;
+    IF e = LSL(1, exponents) - 1 THEN e := 2047
+    ELSIF e > 0 THEN e := e - bias + 1023
+    ELSIF f > 0 THEN shift := fractions + 1 - BitLength(f); f := f * LSL(1, shift) MOD LSL(1, fractions); e := 1 - bias - shift + 1023
+    END;
+    wide := e * LSL(1, 52) + f * LSL(1, 52 - fractions); IF sign = 1 THEN wide := ORD(BITS(wide) + {63}) END
+  END
+RETURN wide
+END Widen;
+
+(* Whether a double can be a float of 2 or 4 bytes and lose nothing, and the bits of that. *)
+PROCEDURE Narrow*(bits, width: INTEGER; VAR short: INTEGER): BOOLEAN;
+VAR exponents, fractions, sign, e, f, bias, m, k, top: INTEGER; fits: BOOLEAN;
+BEGIN
+  IF width = 2 THEN exponents := 5; fractions := 10 ELSE exponents := 8; fractions := 23 END;
+  sign := ORD(bits < 0); e := ORD(BITS(bits) * {0 .. 62}) DIV LSL(1, 52); f := bits MOD LSL(1, 52); bias := LSL(1, exponents - 1) - 1;
+  short := 0; fits := TRUE;
+  IF e = 2047 THEN fits := f MOD LSL(1, 52 - fractions) = 0; short := (LSL(1, exponents) - 1) * LSL(1, fractions) + f DIV LSL(1, 52 - fractions)
+  ELSIF (e > 0) OR (f > 0) THEN
+    (* The value is m times 2 to the power k, with m odd. *)
+    IF e > 0 THEN m := f + LSL(1, 52); k := e - 1075 ELSE m := f; k := -1074 END;
+    WHILE ~ODD(m) DO m := m DIV 2; INC(k) END;
+    top := k + BitLength(m) - 1; fits := (top <= bias) & (BitLength(m) <= fractions + 1) & (k >= 1 - bias - fractions);
+    IF fits THEN
+      IF top >= 1 - bias THEN short := (top + bias) * LSL(1, fractions) + m * LSL(1, fractions + 1 - BitLength(m)) MOD LSL(1, fractions)
+      ELSE short := m * LSL(1, k - (1 - bias - fractions))
+      END
+    END
+  END;
+  INC(short, sign * LSL(1, exponents + fractions))
+RETURN fits
+END Narrow;
+
+(* ---- text ---- *)
+
+(* Whether the bytes are UTF-8 as RFC 3629 has it. *)
+PROCEDURE IsText(from, to: INTEGER): BOOLEAN;
+VAR i, k, more, low, high, b: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := from; ok := TRUE;
+  WHILE ok & (i < to) DO
+    b := data[i]; low := 80H; high := 0BFH; INC(i);
+    IF b < 80H THEN more := 0
+    ELSIF (b >= 0C2H) & (b <= 0DFH) THEN more := 1
+    ELSIF (b >= 0E0H) & (b <= 0EFH) THEN more := 2; IF b = 0E0H THEN low := 0A0H ELSIF b = 0EDH THEN high := 9FH END
+    ELSIF (b >= 0F0H) & (b <= 0F4H) THEN more := 3; IF b = 0F0H THEN low := 90H ELSIF b = 0F4H THEN high := 8FH END
+    ELSE more := 0; ok := FALSE
+    END;
+    ok := ok & (i + more <= to);
+    IF ok THEN FOR k := 1 TO more DO IF (data[i] < low) OR (data[i] > high) THEN ok := FALSE END; low := 80H; high := 0BFH; INC(i) END END
+  END
+RETURN ok
+END IsText;
+
+(* ---- the reader ---- *)
+
+PROCEDURE Need(bytes, at: INTEGER);
+BEGIN IF bytes > n - pos THEN Stop("Truncated", at) END
+END Need;
+
+(* The head at pos, which is not passed yet. *)
+PROCEDURE Head(VAR e: Event);
+VAR none: Event;
+BEGIN
+  e := none; e.at := pos; Need(1, pos);
+  IF ~stopped THEN
+    e.major := data[pos] DIV 32; e.info := data[pos] MOD 32;
+    IF (e.info >= 28) & (e.info <= 30) THEN Stop("Malformed", pos)
+    ELSIF (e.info >= 24) & (e.info <= 27) THEN e.width := LSL(1, e.info - 24)
+    END
+  END
+END Head;
+
+PROCEDURE Argument(VAR e: Event);
+VAR i: INTEGER;
+BEGIN
+  Need(1 + e.width, e.at); e.arg := 0;
+  IF ~stopped THEN
+    IF e.width = 0 THEN e.arg := e.info
+    ELSIF e.width < 8 THEN FOR i := 1 TO e.width DO e.arg := 256 * e.arg + data[e.at + i] END
+    ELSE FOR i := 1 TO 8 DO e.arg := ORD(BITS(LSL(e.arg, 8)) + BITS(data[e.at + i])) END
+    END
+  END
+END Argument;
+
+PROCEDURE Minimal(e: Event);
+BEGIN
+  IF p.strict & ((e.width = 1) & (e.arg < 24) OR (e.width = 2) & (e.arg < 256) OR (e.width = 4) & (e.arg < 65536)
+    OR (e.width = 8) & (e.arg >= 0) & (e.arg < 100000000H)) THEN Stop("NotMinimal", e.at)
+  END
+END Minimal;
+
+PROCEDURE CountItem(at: INTEGER);
+BEGIN IF items + 1 > p.items THEN Stop("TooMany", at) ELSIF ~stopped THEN INC(items) END
+END CountItem;
+
+PROCEDURE Deeper(at: INTEGER);
+BEGIN IF depth + 1 > p.depth THEN Stop("TooDeep", at) END
+END Deeper;
+
+(* Deliver the event, which ends the bytes read so far. *)
+PROCEDURE Emit(event: Event; size: INTEGER);
+VAR e: Event;
+BEGIN
+  e := event;
+  IF e.at + size - start > p.root THEN Stop("TooLarge", e.at) END;
+  IF (open > 0) & ~stopped THEN IF e.at + size - keys[0] > p.keys THEN Stop("TooLarge", keys[0]) END END;
+  IF ~stopped THEN pos := e.at + size; e.size := size; e.depth := depth; events[count] := e; INC(count) END
+END Emit;
+
+(* The last event also closes one container. *)
+PROCEDURE Close;
+BEGIN IF ~stopped THEN INC(events[count - 1].closed) END
+END Close;
+
+PROCEDURE String(head: Event; bignum: BOOLEAN);
+VAR e: Event; size: INTEGER;
+BEGIN
+  e := head;
+  Argument(e); IF ~stopped THEN Minimal(e) END;
+  (* RFC 8949, 3.4.3: an integer that fits major type 0 or 1 is not a bignum, and a bignum has no zero in front. *)
+  IF bignum & p.strict & ~Above(e.arg, 8) THEN Stop("NotMinimal", e.at) END;
+  IF ~stopped THEN CountItem(e.at) END;
+  IF Above(e.arg, p.payload) THEN Stop("TooLarge", e.at) END;
+  IF ~stopped THEN
+    size := 1 + e.width + e.arg; IF e.at + size - start > p.root THEN Stop("TooLarge", e.at) END; Need(size, e.at)
+  END;
+  IF ~stopped THEN
+    IF bignum & p.strict & (data[e.at + 1 + e.width] = 0) THEN Stop("NotMinimal", e.at) END;
+    IF (e.major = 3) & ~IsText(e.at + 1 + e.width, e.at + size) THEN Stop("InvalidUTF8", e.at) END;
+    Emit(e, size)
+  END
+END String;
+
+(* -1, 0 or 1 for a key before, equal to or after another. *)
+PROCEDURE Compare(a, aEnd, b, bEnd: INTEGER): INTEGER;
+VAR order, i: INTEGER;
+BEGIN
+  order := 0; i := 0;
+  IF p.lengthFirst & (aEnd - a # bEnd - b) THEN order := 1 - 2 * ORD(aEnd - a < bEnd - b)
+  ELSE
+    WHILE (order = 0) & (a + i < aEnd) & (b + i < bEnd) DO
+      IF data[a + i] # data[b + i] THEN order := 1 - 2 * ORD(data[a + i] < data[b + i]) END; INC(i)
+    END;
+    IF (order = 0) & (aEnd - a # bEnd - b) THEN order := 1 - 2 * ORD(aEnd - a < bEnd - b) END
+  END
+RETURN order
+END Compare;
+
+(* One data item. TRUE when it was the break of the container instead, where one may be. *)
+PROCEDURE Item(mayBreak, bignum: BOOLEAN): BOOLEAN;
+VAR e, chunk: Event; short, i, left, from, last, lastEnd, order: INTEGER; broke: BOOLEAN;
+BEGIN
+  broke := FALSE; Head(e);
+  IF ~stopped & (e.info = 31) THEN
+    IF e.major = 7 THEN IF mayBreak THEN broke := TRUE; e.stop := TRUE; Emit(e, 1) ELSE Stop("Malformed", e.at) END
+    ELSIF (e.major < 2) OR (e.major = 6) THEN Stop("Malformed", e.at)
+    ELSIF ~p.indefinite THEN Stop("Unsupported", e.at)
+    END
+  END;
+  IF stopped OR broke THEN
+  ELSIF e.major = 7 THEN
+    Argument(e);
+    IF ~stopped THEN
+      IF (e.info = 24) & (e.arg < 32) THEN Stop("Malformed", e.at)
+      ELSIF e.info > 24 THEN
+        IF ~p.floats THEN Stop("Unsupported", e.at)
+        ELSIF p.sorted & ((e.width > 2) & Narrow(Widen(e.arg, e.width), 2, short) OR (e.width > 4) & Narrow(e.arg, 4, short)) THEN Stop("NotMinimal", e.at)
+        END
+      ELSIF ~p.simples & ((e.arg < 20) OR (e.arg > 22)) THEN Stop("Unsupported", e.at)
+      END
+    END;
+    IF ~stopped THEN CountItem(e.at); Emit(e, 1 + e.width) END
+  ELSIF e.major < 2 THEN
+    Argument(e); IF ~stopped THEN Minimal(e); CountItem(e.at); Emit(e, 1 + e.width) END
+  ELSIF (e.major < 4) & (e.info < 31) THEN String(e, bignum & (e.major = 2))
+  ELSIF e.major < 4 THEN
+    Deeper(e.at); CountItem(e.at); Emit(e, 1); INC(depth);
+    WHILE ~stopped & ~broke DO
+      Head(chunk);
+      IF ~stopped THEN
+        IF (chunk.major = 7) & (chunk.info = 31) THEN broke := TRUE; chunk.stop := TRUE; Emit(chunk, 1)
+        ELSIF (chunk.major # e.major) OR (chunk.info = 31) THEN Stop("Malformed", chunk.at)
+        ELSE String(chunk, FALSE)
+        END
+      END
+    END;
+    broke := FALSE; DEC(depth); Close
+  ELSIF e.major = 6 THEN
+    Argument(e);
+    IF ~stopped THEN
+      Minimal(e); Deeper(e.at); CountItem(e.at); Emit(e, 1 + e.width); INC(depth);
+      IF ~stopped THEN broke := Item(FALSE, (e.arg = 2) OR (e.arg = 3)); ASSERT(~broke) END; DEC(depth); Close
+    END
+  ELSE
+    IF e.info < 31 THEN Argument(e); IF ~stopped THEN Minimal(e) END END;
+    IF ~stopped THEN Deeper(e.at); CountItem(e.at) END;
+    left := p.items - items;
+    IF ~stopped & (e.info < 31) & ((e.major = 4) & Above(e.arg, left) OR (e.major = 5) & Above(e.arg, left DIV 2)) THEN Stop("TooMany", e.at) END;
+    IF ~stopped THEN Emit(e, 1 + e.width) END;
+    INC(depth); i := 0; last := -1; lastEnd := -1;
+    WHILE ~stopped & ~broke & ((e.info = 31) OR (i < e.arg)) DO
+      from := pos;
+      IF e.major = 4 THEN broke := Item(e.info = 31, FALSE)
+      ELSE
+        IF p.sorted THEN keys[open] := from; INC(open) END;
+        broke := Item(e.info = 31, FALSE);
+        IF ~stopped & ~broke THEN
+          IF p.sorted THEN
+            DEC(open);
+            IF last >= 0 THEN
+              order := Compare(last, lastEnd, from, pos);
+              IF order >= 0 THEN                    (* the last event of the key is not delivered *)
+                DEC(count); IF order = 0 THEN Stop("Duplicate", from) ELSE Stop("OutOfOrder", from) END
+              END
+            END;
+            last := from; lastEnd := pos
+          END;
+          IF ~stopped THEN ASSERT(~Item(FALSE, FALSE)) END
+        END
+      END;
+      INC(i)
+    END;
+    broke := FALSE; DEC(depth); Close
+  END
+RETURN broke
+END Item;
+
+(* Read the first `size` bytes of the input as a whole. *)
+PROCEDURE Read*(input: BYTES; size: INTEGER; policy: Policy);
+BEGIN
+  data := input; n := size; p := policy; count := 0; pos := 0; items := 0; depth := 0; start := 0; open := 0; stopped := FALSE;
+  WHILE ~stopped DO
+    IF pos = n THEN IF p.sequence OR (count > 0) THEN Stop("End", pos) ELSE Stop("Truncated", pos) END
+    ELSIF (count > 0) & ~p.sequence THEN Stop("Trailing", pos)
+    ELSE start := pos; items := 0; ASSERT(~Item(FALSE, FALSE)); IF ~stopped THEN events[count - 1].complete := TRUE END
+    END
+  END
+END Read;
+END Model.

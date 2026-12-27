@@ -1,0 +1,28 @@
+MODULE Main;
+IMPORT D := CBOR.Document, C := IO.Console;
+
+PROCEDURE Say(s: STRING);
+VAR ignored: INTEGER;
+BEGIN ignored := C.PrintLine(s)
+END Say;
+
+PROCEDURE main(): INTEGER;
+VAR b: D.Builder; data: BYTES; doc: D.Value; err: D.Error; status: INTEGER;
+BEGIN
+  D.BeginMap(b);
+    D.PutText(b, "name", "Ada");
+    D.AddKey(b, "scores"); D.BeginArray(b); D.AddInt(b, 7); D.AddReal(b, 1.5); D.EndArray(b);
+    D.AddLabel(b, 3); D.AddBool(b, TRUE);
+  D.EndMap(b);
+  status := D.Finish(b, data, err);                  (* data is what you send *)
+
+  IF status = D.Ok THEN status := D.Parse(data, doc, err) END;
+  IF status # D.Ok THEN Say(D.Explain(err))
+  ELSE
+    Say(D.TextOr(doc, "name", "nobody"));
+    status := D.SetInt(doc, "scores[0]", 8);
+    IF status # D.Ok THEN Say("scores[0]: " + D.Describe(status)) END;
+    Say(D.Diagnose(doc))                             (* {3: true, "name": "Ada", "scores": [8, 1.5]} *)
+  END
+RETURN status END main;
+END Main.

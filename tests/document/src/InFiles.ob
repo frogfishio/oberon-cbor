@@ -1,0 +1,99 @@
+MODULE InFiles;
+(* Documents and sequences in files. All files are in the folder where the test runs, and it removes them. *)
+IMPORT D := CBOR.Document, S := CBOR.Sequence, F := Forms, T := Tell, Files := IO.Files, IO, Text;
+
+CONST Name = "cbor-test.tmp"; Most = 200;
+
+PROCEDURE Put(data: BYTES);
+VAR report: Files.Report;
+BEGIN ASSERT(Files.Replace(Name, data, report) = IO.Ok)
+END Put;
+
+PROCEDURE Held(): BYTES;
+VAR report: Files.Report; data: BYTES;
+BEGIN ASSERT(Files.ReadAll(Name, 100000000, data, report) = IO.Ok)
+RETURN data
+END Held;
+
+PROCEDURE Gone(name: STRING);
+VAR why: INTEGER;
+BEGIN IF Files.Remove(name, why) # IO.Ok THEN why := 0 END
+END Gone;
+
+PROCEDURE Documents*;
+VAR v, w, none: D.Value; err: D.Error; limits: D.Limits; data: BYTES;
+
+  PROCEDURE Says(status, code: INTEGER; expected: STRING);
+  BEGIN T.Check((status = code) & (err.code = code) & (D.Explain(err) = expected), "it says: " + D.Explain(err), data)
+  END Says;
+
+BEGIN
+  Gone(Name); data := F.Hex("bf616201616101ff"); ASSERT(D.Parse(data, v, err) = D.Ok);
+  Says(D.LoadFile(Name, w, err), D.FileMissing, "cbor-test.tmp: the file does not exist"); T.Check(D.Kind(w) = D.None, "a failed LoadFile changes nothing", data);
+  Says(D.SaveFile(Name, v, err), D.Ok, "cbor-test.tmp: no error"); T.Check(Held() = F.Hex("a2616101616201"), "SaveFile writes the deterministic form", Held());
+  Says(D.LoadFile(Name, w, err), D.Ok, "cbor-test.tmp: no error"); T.Check(D.Format(w) = D.Format(v), "LoadFile", D.Format(w));
+  Says(D.SaveFile(Name, none, err), D.InvalidState, "cbor-test.tmp: nothing was read into this value"); T.Check(Held() = F.Hex("a2616101616201"), "a failed SaveFile leaves the old file", Held());
+  D.Defaults(limits); limits.bytes := 6; Says(D.LoadFileWithin(Name, limits, w, err), D.TooLarge, "cbor-test.tmp: the input is larger than the limit");
+  limits.bytes := 0; Says(D.LoadFileWithin(Name, limits, w, err), D.InvalidRange, "cbor-test.tmp: the limits are out of range");
+  Says(D.SaveFile("no-such-folder/x", v, err), D.CannotWrite, "no-such-folder/x: the folder does not exist"); Says(D.SaveFile("", v, err), D.CannotWrite, "this is not a valid file name");
+  Says(D.LoadFile(".", w, err), D.CannotRead, ".: this is a directory, not a file");
+  Put(F.Hex("a161611c")); Says(D.LoadFile(Name, w, err), D.Syntax, "cbor-test.tmp, byte 3: no value begins or ends like this");
+  Gone(Name); T.Told("documents in files")
+END Documents;
+
+PROCEDURE Sequences*;
+VAR w: S.Writer; other: S.Writer; r: S.Reader; b: D.Builder; err, again: D.Error; x: F.Item; v, none: D.Value; i, k, n, count, end: INTEGER; limits: D.Limits;
+    plain: ARRAY Most OF BYTES; ends: ARRAY Most OF INTEGER; whole, large, data: BYTES;
+
+  (* How many values there are, and what the end is. *)
+  PROCEDURE Count(limits: D.Limits): INTEGER;
+  VAR n: INTEGER; v: D.Value;
+  BEGIN
+    n := 0; ASSERT(S.OpenWithin(r, Name, limits, err) = D.Ok);
+    WHILE S.Next(r, v, err) DO T.Check((n < count) & (D.Format(v) = plain[n]), "value " + Text.FromInt(n), whole); INC(n) END;
+    T.Check(~S.Next(r, v, again) & (again.code = err.code) & (again.offset = err.offset) & (again.cut = err.cut), "the end stays the end", data); S.Close(r)
+  RETURN n
+  END Count;
+
+BEGIN
+  Gone(Name); D.Defaults(limits); count := Most; T.Check((S.Open(r, Name, err) = D.FileMissing) & ~S.Next(r, v, err) & (err.code = D.FileMissing), "no file", data); S.Close(r);
+  T.Check(~S.Next(r, v, err) & (err.code = D.InvalidState), "nothing is open", data); S.Close(r);
+  (* written, and read again *)
+  ASSERT(S.Create(w, Name, err) = D.Ok); T.Check(S.Create(w, Name, err) = D.InvalidState, "it writes a file already", data);
+  FOR i := 0 TO Most - 1 DO
+    F.Random(4, x); plain[i] := x.plain; whole := whole + x.plain; ends[i] := LEN(whole); ASSERT(D.Parse(x.one, v, err) = D.Ok);
+    IF ODD(i) THEN T.Check(S.AddValue(w, v, err) = D.Ok, "AddValue", x.one) ELSE D.AddValue(b, v); T.Check(S.Add(w, b, err) = D.Ok, "Add", x.one) END
+  END;
+  T.Check(S.Open(r, Name, err) = D.FileMissing, "the file has no name before Finish", data);
+  T.Check((S.Finish(w, err) = D.Ok) & (Held() = whole), "a sequence is written", data); T.Check((Count(limits) = Most) & (err.code = D.Ok) & ~err.cut, "and read again", data);
+  T.Check((S.Finish(w, err) = D.InvalidState) & (S.AddValue(w, v, err) = D.InvalidState), "nothing is open for writing", data);
+  (* the first failure stays, and the old file too *)
+  ASSERT(S.Create(w, Name, err) = D.Ok); D.AddInt(b, 1); ASSERT(S.Add(w, b, err) = D.Ok); D.BeginArray(b); D.EndMap(b);
+  T.Check((S.Add(w, b, err) = D.InvalidState) & (D.Explain(err) = "cbor-test.tmp, call 2: there is no map to end here"), D.Explain(err), data);
+  D.AddInt(b, 1); T.Check(S.Add(w, b, err) = D.InvalidState, "a value after a failure", data); T.Check((S.Finish(w, err) = D.InvalidState) & (err.call = 2) & (Held() = whole), "Finish after a failure", data);
+  ASSERT(S.Create(w, Name, err) = D.Ok); T.Check(S.AddValue(w, none, err) = D.InvalidState, "a value of nothing", data); S.Cancel(w); T.Check(Held() = whole, "Cancel", data);
+  T.Check((S.Create(other, "no-such-folder/x", err) = D.CannotWrite) & (S.AddValue(other, v, err) = D.CannotWrite) & (S.Finish(other, err) = D.CannotWrite), "a folder that is not there", data);
+  ASSERT((S.Create(w, Name, err) = D.Ok) & (S.Finish(w, err) = D.Ok)); T.Check((Held() = F.Hex("")) & (Count(limits) = 0) & (err.code = D.Ok), "an empty sequence", data);
+  (* cut at each byte of the first values *)
+  end := 0; WHILE ends[end] < 300 DO INC(end) END; n := 0;
+  FOR k := 0 TO ends[end] DO
+    WHILE (n < count) & (ends[n] <= k) DO INC(n) END; data := F.Part(whole, 0, k); Put(data); i := Count(limits); T.Check(i = n, "so many whole values", data);
+    IF n > 0 THEN i := ends[n - 1] ELSE i := 0 END;
+    IF i = k THEN T.Check(err.code = D.Ok, "a clean end", data) ELSE T.Check((err.code = D.Syntax) & err.cut & (err.offset >= i) & (err.offset <= k), "an end in the middle", data) END
+  END;
+  (* damaged *)
+  Put(F.Part(whole, 0, ends[2]) + F.Hex("1c") + F.Part(whole, ends[2], 100)); T.Check((Count(limits) = 3) & (err.code = D.Syntax) & ~err.cut & (err.offset = ends[2]), "a damaged value", data);
+  Put(F.Part(whole, 0, ends[2]) + F.Hex("a201020103")); T.Check((Count(limits) = 3) & (err.code = D.Duplicate) & (err.offset = ends[2] + 3) & (err.first = ends[2] + 1), "a key twice", data);
+  (* values longer than what is read at once, and a limit in the middle *)
+  large := F.Head(2, 100000, 0); data := F.Hex("00"); WHILE LEN(data) < 65536 DO data := data + data END; large := large + data + F.Part(data, 0, 34464);
+  count := 4; plain[0] := F.Hex("01"); plain[1] := large; plain[2] := large; plain[3] := F.Hex("02"); data := plain[0] + large + large + plain[3]; Put(data);
+  T.Check((Count(limits) = 4) & (err.code = D.Ok), "long values", plain[0]);
+  limits.bytes := LEN(large); T.Check((Count(limits) = 4) & (err.code = D.Ok), "as long as the limit", plain[0]);
+  DEC(limits.bytes); T.Check((Count(limits) = 1) & (err.code = D.TooLarge) & (err.offset = 1), "one more than the limit: " + D.Explain(err), plain[0]);
+  limits.bytes := 10; T.Check((Count(limits) = 1) & (err.code = D.TooLarge) & ~err.cut & (err.offset = 1), "far more than the limit: " + D.Explain(err), plain[0]);
+  Put(plain[0] + F.Hex("5a7fffffff00")); T.Check((Count(limits) = 1) & (err.code = D.Syntax) & err.cut, "a promise of more than the file has", plain[0]);
+  D.Defaults(limits); Put(plain[0] + F.Hex("9a7fffffff") + large); T.Check((Count(limits) = 1) & err.cut, "a long promise", plain[0]);
+  limits.depth := 0; T.Check(S.OpenWithin(r, Name, limits, err) = D.InvalidRange, "a limit of 0", plain[0]); S.Close(r);
+  Gone(Name); T.Told("sequences in files")
+END Sequences;
+END InFiles.

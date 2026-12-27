@@ -1,0 +1,321 @@
+MODULE Main;
+(* CBOR.Document, through its public API only. *)
+IMPORT D := CBOR.Document, CBOR, F := Forms, T := Tell, W := Writing, InFiles, C := IO.Console, Host, Text, Bytes;
+
+(* Wide places are for inputs of 2 GiB. A limit that allows them asks for wide places, however short the input is. *)
+PROCEDURE Limits(VAR limits: D.Limits; wide: BOOLEAN);
+BEGIN D.Defaults(limits); IF wide THEN limits.bytes := 80000000H END
+END Limits;
+
+PROCEDURE Read(data: BYTES; wide: BOOLEAN; VAR v: D.Value): INTEGER;
+VAR err: D.Error; limits: D.Limits;
+BEGIN Limits(limits, wide)
+RETURN D.ParseWithin(data, limits, v, err)
+END Read;
+
+(* Every path finds the value again that it was made for. *)
+PROCEDURE Paths(root, v: D.Value; data: BYTES);
+VAR i: INTEGER; item, back, key, inner: D.Value; path: STRING;
+BEGIN
+  path := D.Path(v);
+  T.Check((D.Get(root, path, back) = D.Ok) & (D.Offset(back) = D.Offset(v)) & (D.Kind(back) = D.Kind(v)) & (D.Path(back) = path), "path " + path, data);
+  IF D.KeyValue(v, key) THEN
+    T.Check(D.Path(key) = "", "the path of a key is empty", data); T.Check(D.Key(v) = D.TextOr(key, "", ""), "Key", data);
+    i := 0; WHILE D.Next(key, i, inner) DO Paths(key, inner, data) END
+  END;
+  i := 0; WHILE D.Next(v, i, item) DO Paths(root, item, data) END; T.Check(i = D.Count(v), "Count", data)
+END Paths;
+
+PROCEDURE Forms(rounds: INTEGER);
+VAR x, y: F.Item; v, w: D.Value; err: D.Error; i, status: INTEGER; s, sum: BYTES; wide: BOOLEAN; seen: ARRAY 12 OF INTEGER;
+BEGIN
+  FOR i := 0 TO 11 DO seen[i] := 0 END;
+  FOR i := 1 TO rounds DO
+    wide := ODD(i); F.Random(4, x); status := Read(x.one, wide, v); T.Check(status = D.Ok, "one form is read", x.one);
+    IF status = D.Ok THEN
+      INC(seen[D.Kind(v)]); T.Check(D.Format(v) = x.plain, "one form is written deterministically", x.one); Paths(v, v, x.one);
+      T.Check((D.GetSource(v, "", s) = D.Ok) & (s = x.one), "the source is as it came", x.one)
+    END;
+    status := Read(x.two, wide, v); T.Check((status = D.Ok) & (D.Format(v) = x.plain), "another form", x.two);
+    T.Check((D.ParseDeterministic(x.plain, v, err) = D.Ok) & (D.Format(v) = x.plain), "the deterministic form is accepted", x.plain);
+    IF x.one # x.plain THEN T.Check(D.ParseDeterministic(x.one, v, err) = D.NotDeterministic, "another is not", x.one) END;
+    (* two forms of one value are one key, and two values are sorted by their deterministic bytes *)
+    s := F.Byte(162) + x.one + F.Byte(1) + x.two + F.Byte(2);
+    T.Check((D.Parse(s, v, err) = D.Duplicate) & (err.offset = 2 + LEN(x.one)) & (err.first = 1), "the same key in two forms", s);
+    IF i MOD 3 = 0 THEN F.Random(2, y) ELSE F.Random(0, y); F.Random(0, x) END;
+    s := F.Byte(162) + x.one + F.Byte(1) + y.two + F.Byte(2); status := Read(s, wide, v);
+    IF x.key = y.key THEN T.Check(status = D.Duplicate, "two equal keys", s)
+    ELSE
+      IF F.IsBefore(x.plain, y.plain) THEN sum := F.Byte(162) + x.plain + F.Byte(1) + y.plain + F.Byte(2) ELSE sum := F.Byte(162) + y.plain + F.Byte(2) + x.plain + F.Byte(1) END;
+      T.Check((status = D.Ok) & (D.Format(v) = sum), "two keys in order", s); IF status = D.Ok THEN Paths(v, v, s) END
+    END
+  END;
+  FOR i := D.Map TO D.Simple DO T.Check(seen[i] > 0, "kind " + Text.FromInt(i) + " was never seen", s) END;
+  T.Told("random forms")
+END Forms;
+
+(* What the event reader says, which the client trace checks against another one. *)
+PROCEDURE Judge(data: BYTES; VAR at: INTEGER): INTEGER;
+VAR r: CBOR.Reader; limits: CBOR.Limits; ev: CBOR.Event; live: Bytes.Range; a: ARRAY 4096 OF BYTE; status: INTEGER;
+BEGIN
+  a := data; CBOR.Full(limits); limits.items := 2000000; limits.payload := 16777216; limits.root := 16777216; live.start := 0; live.count := LEN(data); ASSERT(CBOR.Reset(r, limits));
+  REPEAT status := CBOR.Next(r, a, live, TRUE, ev) UNTIL status # CBOR.Ready; at := CBOR.ErrorAt(r)
+RETURN status
+END Judge;
+
+(* Broken input: cut at every byte, or with a byte changed. A trap would end the test. *)
+PROCEDURE Broken(rounds: INTEGER);
+VAR x: F.Item; v, w: D.Value; err: D.Error; i, k, status, expected, at, good, twice: INTEGER; s: BYTES; limits: D.Limits;
+BEGIN
+  good := 0; twice := 0;
+  FOR i := 1 TO rounds DO
+    F.Random(4, x); Limits(limits, ODD(i));
+    FOR k := 0 TO LEN(x.one) - 1 DO
+      status := D.ParseWithin(F.Part(x.one, 0, k), limits, v, err); T.Check((status = D.Syntax) & err.cut & (err.offset >= 0) & (D.Explain(err) # ""), "cut at " + Text.FromInt(k), x.one);
+      s := F.Part(x.one, 0, k) + F.Byte(F.Pick(256)) + F.Part(x.one, k + 1, LEN(x.one) - k - 1);
+      status := D.ParseWithin(s, limits, v, err); expected := Judge(s, at);
+      IF status = D.Ok THEN INC(good); T.Check(expected = CBOR.End, "accepted", s); T.Check((D.Parse(D.Format(v), w, err) = D.Ok) & (D.Format(w) = D.Format(v)), "written and read again", s)
+      ELSIF status = D.Duplicate THEN INC(twice); T.Check((at < 0) OR (err.offset <= at), "a key twice", s); T.Check((err.key # "") & (err.first >= 0) & (err.first < err.offset), "and its name", s)
+      ELSE T.Check((expected # CBOR.End) & (err.offset = at), "refused " + D.Explain(err), s) END
+    END
+  END;
+  T.Told("broken: " + Text.FromInt(good) + " were still good, " + Text.FromInt(twice) + " had a key twice")
+END Broken;
+
+PROCEDURE Sequences(rounds: INTEGER);
+VAR i, k, at, count, end: INTEGER; x: F.Item; plain, one: ARRAY 10 OF BYTES; s: BYTES; v: D.Value; err: D.Error; ends: ARRAY 10 OF INTEGER;
+BEGIN
+  FOR i := 1 TO rounds DO
+    count := F.Pick(10); s := F.Part(s, 0, 0);
+    FOR k := 0 TO count - 1 DO F.Random(4, x); plain[k] := x.plain; one[k] := x.one; s := s + x.one; ends[k] := LEN(s) END;
+    at := 0;
+    FOR k := 0 TO count - 1 DO T.Check((D.ParseNext(s, at, v, err) = D.Ok) & (at = ends[k]) & (D.Format(v) = plain[k]), "value " + Text.FromInt(k) + " of a sequence", s) END;
+    T.Check((at = LEN(s)) & (D.ParseNext(s, at, v, err) = D.Syntax) & (at = LEN(s)) & (err.offset = LEN(s)), "the end of a sequence", s);
+    IF count > 0 THEN
+      end := LEN(s) - 1; at := 0; IF count > 1 THEN at := ends[count - 2] END; k := at;
+      T.Check((D.ParseNext(F.Part(s, 0, end), at, v, err) = D.Syntax) & (at = k) & (err.offset >= k), "a sequence that is cut", s)
+    END
+  END;
+  T.Told("sequences")
+END Sequences;
+
+(* What helps to build a path or a message. *)
+PROCEDURE Helpers;
+VAR v, w: D.Value; e: D.Error; status: INTEGER; yes: BOOLEAN;
+
+  (* The key is found by the path that Quote makes, whatever is in it. *)
+  PROCEDURE Key(key, path: STRING);
+  VAR n: INTEGER;
+  BEGIN
+    status := D.Set(v, D.Quote(key), w);
+    T.Check((D.Quote(key) = path) & (status = D.Ok) & (D.GetInt(v, D.Quote(key), n) = D.Ok) & (n = 5), "Quote " + path, D.Format(v))
+  END Key;
+
+  (* Two spellings of one key. *)
+  PROCEDURE Same(one, other: STRING);
+  VAR x: D.Value; n: INTEGER;
+  BEGIN
+    ASSERT(D.Parse(F.Hex("a0"), x, e) = D.Ok); status := D.SetInt(x, one, 7);
+    T.Check((status = D.Ok) & (D.GetInt(x, other, n) = D.Ok) & (n = 7) & (D.Count(x) = 1), one + " is " + other, D.Format(x))
+  END Same;
+
+  PROCEDURE Named(hex, name: STRING);
+  BEGIN T.Check((D.Parse(F.Hex(hex), v, e) = D.Ok) & (D.KindName(D.Kind(v)) = name), "KindName " + name, F.Hex(hex))
+  END Named;
+
+BEGIN
+  ASSERT((D.Parse(F.Hex("a0"), v, e) = D.Ok) & (D.Parse(F.Hex("05"), w, e) = D.Ok));
+  Key("name", "name"); Key("a-b_1", "a-b_1"); Key("", "\"\""); Key("a.b", "\"a.b\""); Key("{1}", "\"{1}\""); Key("say \"\\\"", "\"say \\\"\\\\\\\"\"");
+  T.Check(D.Count(v) = 6, "six keys", D.Format(v));
+  Same("\"a\\\"b\\\\c\"", "'a\"b\\c'"); Same("\"\\u00e9\"", "'é'"); Same("\"\\/\\b\\ud83d\\ude00\"", D.Quote("/" + STR(CHR(8)) + STR(CHR(1F600H))));
+  T.Check((D.Get(v, "'a\\'b'", w) = D.InvalidPath) & (D.Get(v, "\"\\x\"", w) = D.InvalidPath) & (D.Get(v, "'\\u00e9'", w) = D.Missing), "no escape in single quotes", D.Format(v));
+  (* the joined path of the README, {"a": {"b": [0, 0, 18({3: {"c": 5}})]}} *)
+  ASSERT(D.Parse(F.Hex("a16161a16162830000d2a103a1616305"), v, e) = D.Ok);
+  T.Check((D.IntOr(v, "a.b[2](18){3}.c", 0) = 5) & (D.Get(v, "a.b.[2]", w) = D.InvalidPath) & (D.Get(v, "a.b[2].(18)", w) = D.InvalidPath) & (D.Get(v, "a.b[2](18).{3}", w) = D.InvalidPath), "a dot only before a text key", D.Format(v));
+  (* another tag than the one there is Missing for all three *)
+  ASSERT(D.Parse(F.Hex("a16161d201"), v, e) = D.Ok); w := v;
+  T.Check((D.Get(v, "a(17)", w) = D.Missing) & (D.SetInt(v, "a(17)", 2) = D.Missing) & (D.Remove(v, "a(17)") = D.Missing) & (D.Format(v) = F.Hex("a16161d201")), "another tag", D.Format(v));
+  T.Check((D.SetInt(v, "a.b", 2) = D.WrongType) & (D.SetInt(v, "a(18)", 2) = D.Ok) & (D.Format(v) = F.Hex("a16161d202")), "the same tag", D.Format(v));
+  T.Check((D.Label(3) = "{3}") & (D.Label(-2) = "{-2}"), "Label", D.Format(v));
+  status := D.SetInt(v, D.Label(-2), 8); T.Check((status = D.Ok) & (D.IntOr(v, "{-2}", 0) = 8), "a path with Label", D.Format(v));
+  ASSERT(D.Parse(F.Hex("83f5f401"), v, e) = D.Ok); yes := FALSE;
+  T.Check((D.GetBool(v, "[0]", yes) = D.Ok) & yes, "GetBool true", D.Format(v));
+  T.Check((D.GetBool(v, "[2]", yes) = D.WrongType) & (D.GetBool(v, "[3]", yes) = D.Missing) & yes, "GetBool changes nothing", D.Format(v));
+  T.Check((D.GetBool(v, "[1]", yes) = D.Ok) & ~yes, "GetBool false", D.Format(v));
+  Named("a0", "a map"); Named("80", "an array"); Named("60", "a text"); Named("00", "an integer"); Named("f93c00", "a float"); Named("f4", "a boolean");
+  Named("f6", "a null"); Named("40", "a byte string"); Named("d82000", "a tagged value"); Named("f7", "an undefined"); Named("f0", "a simple value")
+END Helpers;
+
+PROCEDURE Fixed;
+VAR v, w: D.Value; e: D.Error; n: INTEGER; x: REAL; b: BYTES; negative: BOOLEAN; limits: D.Limits;
+
+  PROCEDURE Says(hex, expected: STRING);
+  VAR status: INTEGER; s: STRING;
+  BEGIN status := D.Parse(F.Hex(hex), v, e); IF status = D.Ok THEN s := "ok" ELSE s := D.Explain(e) END; T.Check(s = expected, "it says: " + s, F.Hex(hex))
+  END Says;
+
+  PROCEDURE Strict(hex, expected: STRING);
+  VAR status: INTEGER; s: STRING;
+  BEGIN status := D.ParseDeterministic(F.Hex(hex), v, e); IF status = D.Ok THEN s := "ok" ELSE s := D.Explain(e) END; T.Check(s = expected, "strictly it says: " + s, F.Hex(hex))
+  END Strict;
+
+  (* As the first of a sequence, so that the size of the input is no limit. *)
+  PROCEDURE Promise(hex: STRING; status: INTEGER);
+  VAR at: INTEGER;
+  BEGIN at := 0; T.Check((D.ParseNextWithin(F.Hex(hex), limits, at, v, e) = status) & (e.cut = (status = D.Syntax)), "a promise of more: " + D.Explain(e), F.Hex(hex))
+  END Promise;
+
+  PROCEDURE Is(path: STRING; status: INTEGER);
+  BEGIN T.Check(D.Get(v, path, w) = status, "Get " + path, D.Format(v))
+  END Is;
+
+  PROCEDURE Big(hex, magnitude: STRING; minus: BOOLEAN);
+  BEGIN T.Check((D.Parse(F.Hex(hex), v, e) = D.Ok) & (D.Kind(v) = D.Integer) & (D.GetBig(v, "", negative, b) = D.Ok) & (b = F.Hex(magnitude)) & (negative = minus), "GetBig", F.Hex(hex))
+  END Big;
+
+BEGIN
+  Says("", "byte 0: expected a value, but there is nothing here");
+  Says("0000", "byte 1: expected nothing more after the value");
+  Says("a16161a161628201", "byte 8, in a.b: expected the rest of the value, but the input ends");
+  Says("a201010102", "byte 3: the key {1} is already defined at byte 1");
+  Says("a16161a2616201616202", "byte 7, in a: the key a.b is already defined at byte 4");
+  Says("a1a20101010205", "byte 4: the key {1} is already defined at byte 2");
+  Says("81a1f981010105", "byte 6: expected nothing more after the value");
+  Says("a26161f4ff", "byte 4: no value begins or ends like this");
+  Says("8161ff", "byte 1: this text is not UTF-8");
+  Strict("a201016101c24101", "byte 6, in \"\\u0001\": expected the shortest form of this number, length or tag");
+  Strict("a202010101", "byte 3: this key belongs before the one in front of it");
+  Strict("8118 01", "byte 1: expected the shortest form of this number, length or tag");
+  Strict("9f01ff", "byte 0: expected a length: the deterministic form leaves none open");
+  Strict("fb3ff0000000000000", "byte 0: expected the shortest form of this number, length or tag");
+  Strict("a2f9000001f9800002", "byte 5: the key {=f98000} is already defined at byte 1");
+  Strict("c24101", "byte 1: expected the shortest form of this number, length or tag");
+  (* bignums: leading zeros are allowed, and what fits is the integer. This is a choice, see IsSmall. *)
+  Says("a201 6161 c24101 6162", "byte 4: the key {1} is already defined at byte 1");
+  Says("c2420001", "ok"); T.Check((D.GetInt(v, "", n) = D.Ok) & (n = 1) & (D.Format(v) = F.Hex("01")), "a bignum of 1 is 1", D.Format(v));
+  Says("c340", "ok"); T.Check((D.GetInt(v, "", n) = D.Ok) & (n = -1), "an empty bignum is 0", D.Format(v));
+  Big("00", "", FALSE); Big("20", "01", TRUE); Big("38ff", "0100", TRUE); Big("3bffffffffffffffff", "010000000000000000", TRUE); Big("c249010000000000000000", "010000000000000000", FALSE);
+  Big("c349ffffffffffffffffff", "01000000000000000000", TRUE); Big("1901ff", "01ff", FALSE);
+  Says("c201", "ok"); T.Check(D.Kind(v) = D.Tagged, "a tag 2 before no byte string is a tag", D.Format(v));
+  (* integers and floats *)
+  Says("a2 01 01 f93c00 f94000", "ok"); T.Check((D.IntOr(v, "{1}", 0) = 1) & (D.RealOr(v, "{=f93c00}", 0.0) = 2.0), "1 and 1.0 are two keys", D.Format(v));
+  T.Check((D.GetReal(v, "{1}", x) = D.WrongType) & (D.GetNumber(v, "{1}", x) = D.Ok) & (x = 1.0) & (D.GetInt(v, "{=fb3ff0000000000000}", n) = D.WrongType), "no number changes its kind", D.Format(v));
+  Says("1b0020000000000001", "ok"); T.Check(D.GetNumber(v, "", x) = D.Overflow, "2^53 + 1 is no REAL", D.Format(v));
+  Says("1b7fffffffffffffff", "ok"); T.Check(D.GetNumber(v, "", x) = D.Overflow, "nor is 2^63 - 1", D.Format(v));
+  Says("1b8000000000000000", "ok"); T.Check(D.GetInt(v, "", n) = D.Overflow, "2^63 is no INTEGER", D.Format(v));
+  (* paths *)
+  Says("a4 60 01 01 02 637b317d 03 6161 82 04 d2 a1 03 05", "ok");
+  Is("''", D.Ok); T.Check(D.IntOr(w, "", 0) = 1, "the empty key", b); Is("{1}", D.Ok); T.Check(D.IntOr(w, "", 0) = 2, "{1}", b); Is("'{1}'", D.Ok); T.Check(D.IntOr(w, "", 0) = 3, "'{1}'", b);
+  Is("a[1](18){3}", D.Ok); T.Check((D.IntOr(w, "", 0) = 5) & (D.Path(w) = "a[1](18){3}"), "a[1](18){3}", b); Is("a[1](17)", D.Missing); Is("a[2]", D.Missing); Is("a[99999999999999999999]", D.InvalidPath);
+  Is("a[18446744073709551615]", D.Missing); Is("a(18)", D.WrongType); Is("a.b", D.WrongType); Is("b.c", D.Missing); Is("b", D.Missing); Is(".a", D.InvalidPath); Is("a.", D.InvalidPath); Is("a[1", D.InvalidPath); Is("a[]", D.InvalidPath);
+  Is("{}", D.InvalidPath); Is("{-}", D.InvalidPath); Is("{=}", D.InvalidPath); Is("{=0}", D.InvalidPath); Is("{=0000}", D.InvalidPath); Is("{=1801}", D.Ok); Is("{=c24101}", D.Ok); Is("{=9f01ff}", D.Missing); Is("a b", D.InvalidPath); Is("\"a", D.InvalidPath);
+  Is("{1}a", D.InvalidPath); Is("{-18446744073709551615}", D.Missing); Is("b[", D.InvalidPath);
+  Helpers;
+  (* limits *)
+  D.Defaults(limits); limits.depth := 3; T.Check(D.ParseWithin(F.Hex("818180"), limits, v, e) = D.Ok, "depth 3", b);
+  T.Check((D.ParseWithin(F.Hex("81818180"), limits, v, e) = D.TooLarge) & (D.Explain(e) = "byte 3, in [0][0]: this is nested deeper than the limit"), D.Explain(e), b);
+  limits.entries := 3; T.Check(D.ParseWithin(F.Hex("820102"), limits, v, e) = D.Ok, "3 entries", b); T.Check((D.ParseWithin(F.Hex("83010203"), limits, v, e) = D.TooLarge) & (e.offset = 0), "4 entries", b);
+  limits.bytes := 3; T.Check(D.ParseWithin(F.Hex("820102"), limits, v, e) = D.Ok, "3 bytes", b); T.Check(D.ParseWithin(F.Hex("82010203"), limits, v, e) = D.TooLarge, "4 bytes", b);
+  (* a head that promises more than there is: the input is broken, whatever the limits are *)
+  Says("7b1b0000000000000000", "byte 0: expected the rest of the value, but the input ends"); Says("9a00260002a00009", "byte 0: expected the rest of the value, but the input ends");
+  Says("82019affffffff", "byte 2: expected the rest of the value, but the input ends"); Says("bbffffffffffffffff00", "byte 0: expected the rest of the value, but the input ends");
+  limits.entries := 3; limits.bytes := 100; Promise("83010203", D.TooLarge); Promise("830102", D.Syntax); Promise("a201020304", D.TooLarge); Promise("a2010203", D.Syntax); Promise("9803 00", D.Syntax);
+  limits.bytes := 3; Promise("4401020304", D.TooLarge); Promise("44010203", D.Syntax); Promise("6461626364", D.TooLarge); Promise("64616263", D.Syntax);
+  limits.depth := 0; T.Check(D.ParseWithin(F.Hex("00"), limits, v, e) = D.InvalidRange, "a limit of 0", b);
+  T.Told("fixed")
+END Fixed;
+
+(* The examples of RFC 8949, appendix A: 64 in the deterministic form, and then 17 in another one, each with its deterministic form. *)
+PROCEDURE AppendixA;
+VAR list, part, before: STRING; i, count: INTEGER; v: D.Value; err: D.Error; data: BYTES;
+BEGIN
+  list := "00|01|0a|17|1818|1819|1864|1903e8|1a000f4240|1b000000e8d4a51000|1bffffffffffffffff|c249010000000000000000|"
+    + "3bffffffffffffffff|c349010000000000000000|20|29|3863|3903e7|f90000|f98000|f93c00|fb3ff199999999999a|f93e00|"
+    + "f97bff|fa47c35000|fa7f7fffff|fb7e37e43c8800759c|f90001|f90400|f9c400|fbc010666666666666|f97c00|f97e00|f9fc00|"
+    + "f4|f5|f6|f7|f0|f8ff|c074323031332d30332d32315432303a30343a30305a|c11a514b67b0|c1fb41d452d9ec200000|"
+    + "d74401020304|d818456449455446|d82076687474703a2f2f7777772e6578616d706c652e636f6d|40|4401020304|60|6161|"
+    + "6449455446|62225c|62c3bc|63e6b0b4|64f0908591|80|83010203|8301820203820405|"
+    + "98190102030405060708090a0b0c0d0e0f101112131415161718181819|a0|a201020304|a26161016162820203|826161a161626163|"
+    + "a56161614161626142616361436164614461656145|";
+  count := 0;
+  FOR i := 0 TO LEN(list) - 1 DO
+    IF list[i] # "|" THEN part := part + STR(list[i])
+    ELSE
+      data := F.Hex(part); part := ""; INC(count);
+      T.Check((D.Parse(data, v, err) = D.Ok) & (D.Format(v) = data) & (D.ParseDeterministic(data, v, err) = D.Ok) & (D.Format(v) = data), "appendix A", data); W.Rebuild(data, data)
+    END
+  END;
+  T.Check(count = 64, "how many", data);
+  list := "fa7f800000|f97c00|fa7fc00000|f97e00|faff800000|f9fc00|fb7ff0000000000000|f97c00|fb7ff8000000000000|f97e00|"
+    + "fbfff0000000000000|f9fc00|5f42010243030405ff|450102030405|7f657374726561646d696e67ff|6973747265616d696e67|"
+    + "9fff|80|9f018202039f0405ffff|8301820203820405|9f01820203820405ff|8301820203820405|"
+    + "83018202039f0405ff|8301820203820405|83019f0203ff820405|8301820203820405|"
+    + "9f0102030405060708090a0b0c0d0e0f101112131415161718181819ff|98190102030405060708090a0b0c0d0e0f101112131415161718181819|"
+    + "bf61610161629f0203ffff|a26161016162820203|826161bf61626163ff|826161a161626163|"
+    + "bf6346756ef563416d7421ff|a263416d74216346756ef5|";
+  count := 0;
+  FOR i := 0 TO LEN(list) - 1 DO
+    IF list[i] # "|" THEN part := part + STR(list[i])
+    ELSE
+      INC(count);
+      IF ODD(count) THEN before := part
+      ELSE
+        data := F.Hex(before);
+        T.Check((D.Parse(data, v, err) = D.Ok) & (D.Format(v) = F.Hex(part)) & (D.ParseDeterministic(data, v, err) = D.NotDeterministic), "appendix A, another form", data); W.Rebuild(data, F.Hex(part))
+      END;
+      part := ""
+    END
+  END;
+  T.Check(count = 34, "how many of them", data);
+  T.Told("appendix A")
+END AppendixA;
+
+(* Far more levels than any fixed stack has. *)
+PROCEDURE Deep(depth: INTEGER);
+VAR block: ARRAY 100000 OF BYTE; i, status: INTEGER; v, w: D.Value; err: D.Error; limits: D.Limits; s, map: BYTES;
+BEGIN
+  ASSERT(depth < LEN(block));
+  FOR i := 0 TO LEN(block) - 1 DO block[i] := 129 END; s := BYTES(block) + F.Byte(1);
+  D.Defaults(limits); T.Check((D.ParseWithin(s, limits, v, err) = D.TooLarge) & (err.offset = 100), "depth 100", F.Byte(0));
+  limits.depth := 200000; status := D.ParseWithin(s, limits, v, err); T.Check((status = D.Ok) & (D.Format(v) = s), "a very deep array", F.Byte(0));
+  i := 0; w := v; WHILE D.Next(w, i, w) DO i := 0 END; T.Check(LEN(D.Path(w)) = 3 * LEN(block), "its path", F.Byte(0));
+  T.Check((D.Get(v, D.Path(w), w) = D.Ok) & (D.Offset(w) = LEN(block)), "and back", F.Byte(0));
+  map := F.Byte(162) + s + F.Byte(1) + s + F.Byte(2);
+  T.Check((D.ParseWithin(map, limits, v, err) = D.Duplicate) & (err.offset = LEN(s) + 2), "twice as a key", F.Byte(0));
+  T.Told("deep")
+END Deep;
+
+(* Keys inside keys, each beside a small one: {{{1: 0, 0: 0}: 0, 0: 0}: 0, 0: 0}. To compare each key as a whole would
+   take the square of the depth, here longer than anybody waits. *)
+(* A short input that promises nearly the largest INTEGER of bytes or items, with limits that allow it. *)
+PROCEDURE Promises;
+CONST Most = 7FFFFFFFFFFFFFFFH;
+VAR v: D.Value; err: D.Error; limits: D.Limits; major, last: INTEGER; s: BYTES;
+BEGIN
+  D.Defaults(limits); limits.bytes := Most; limits.entries := Most;
+  FOR major := 2 TO 5 DO FOR last := 0F0H TO 0FFH DO
+    s := F.Hex("81") + F.Byte(32 * major + 27) + F.Hex("7fffffffffffff") + F.Byte(last);
+    T.Check(D.ParseWithin(s, limits, v, err) = D.Syntax, "a promise of nearly everything", s);
+    T.Check(D.ParseWithin(s + F.Byte(97) + F.Byte(97), limits, v, err) = D.Syntax, "and with a little of it", s)
+  END END
+END Promises;
+
+PROCEDURE Hostile;
+CONST Depth = 5000;
+VAR block: ARRAY 4 * Depth + 1 OF BYTE; i, t: INTEGER; v: D.Value; err: D.Error; limits: D.Limits;
+BEGIN
+  FOR i := 0 TO Depth - 1 DO block[i] := 162 END; block[Depth] := 1; FOR i := Depth + 1 TO 4 * Depth DO block[i] := 0 END;
+  D.Defaults(limits); limits.depth := Depth; t := Host.Monotonic();
+  T.Check(D.ParseWithin(BYTES(block), limits, v, err) = D.Ok, "keys inside keys", F.Byte(0));
+  t := (Host.Monotonic() - t) DIV 1000000; T.Check(t < 3000, "it takes too long", F.Byte(0));
+  Promises; T.Told("hostile")
+END Hostile;
+
+PROCEDURE main*(): INTEGER;
+BEGIN
+  Fixed; AppendixA; F.Seed(4711); Forms(3000); Broken(300); Sequences(100); Deep(99999); Hostile;
+  W.Fixed; W.Mistakes; W.Changes(1500); W.Chains(400); W.Growing; W.Deep; InFiles.Documents; InFiles.Sequences;
+  IF T.Failures() = 0 THEN ASSERT(C.PrintLine("document: all checks passed") = 0) END
+  RETURN ORD(T.Failures() > 0)
+END main;
+END Main.

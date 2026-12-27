@@ -1,0 +1,51 @@
+MODULE CBOR;
+(* Emitting a deterministic map from keys the caller supplies already
+   sorted. Each key is compared with the previous key, which is still in
+   the same output array, so one adjacent comparison per key is enough
+   (Bytes.CompareRange). Sorting unsorted keys is a different operation. *)
+IMPORT Bytes, Buf;
+
+TYPE
+  (** What checks the order of the keys of one map while you write it. A map in another map needs its own. *)
+  KeyOrder* = RECORD
+    prev: Bytes.Range; start: INTEGER; has, open, lengthFirst: BOOLEAN
+  END;
+
+(** Begin with a new map. The keys must come in the order of their bytes, or with `lengthFirst` the shorter ones
+    first. *)
+PROCEDURE BeginKeys*(VAR k: KeyOrder; lengthFirst: BOOLEAN);
+BEGIN
+  k.has := FALSE; k.open := FALSE; k.lengthFirst := lengthFirst; k.start := 0
+END BeginKeys;
+
+(** Say that the next key begins at `used`. Then append it with the usual calls, and call `EndKey`. *)
+PROCEDURE BeginKey*(VAR k: KeyOrder; used: INTEGER);
+BEGIN k.start := used; k.open := TRUE END BeginKey;
+
+(** Say that the key ends at `used`, and check it against the one before. OutOfOrder or Duplicate if it may not
+    stand there: the key is taken away again, and `used` is where it began. InvalidState without `BeginKey`, or if
+    `used` is before it. The keys that were written must still be in `dst`.
+    It does not sort. A Builder of CBOR.Document does. *)
+PROCEDURE EndKey*(VAR k: KeyOrder; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR status, order: INTEGER; cur: Bytes.Range; ok: BOOLEAN;
+BEGIN
+  IF ~k.open OR (k.start > used) OR ~Bytes.ValidRange(LEN(dst), k.start, used - k.start) THEN
+    status := InvalidState
+  ELSE
+    cur.start := k.start; cur.count := used - k.start; status := Ok;
+    IF k.has THEN
+      IF k.lengthFirst & (k.prev.count # cur.count) THEN
+        IF k.prev.count < cur.count THEN order := -1 ELSE order := 1 END
+      ELSE ok := Bytes.CompareRange(dst, k.prev, dst, cur, order); ASSERT(ok)
+      END;
+      IF order = 0 THEN status := Duplicate ELSIF order > 0 THEN status := OutOfOrder END
+    END;
+    IF status = Ok THEN k.prev := cur; k.has := TRUE
+    ELSE ok := Buf.Truncate(dst, used, k.start); ASSERT(ok)
+    END;
+    k.open := FALSE
+  END
+  RETURN status
+END EndKey;
+
+END CBOR.

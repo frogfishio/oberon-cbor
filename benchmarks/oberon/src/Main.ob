@@ -1,0 +1,202 @@
+MODULE Main;
+(* Benchmark client: the workloads of benchmarks/README.md on the corpus
+   that "trace corpus" of tests/trace writes, read once before timing (no disk I/O is timed).
+   Usage: bench CORPUS REPS
+   Prints one line per workload and repetition:
+     workload rep nanoseconds checksum
+   Or: bench WORKLOAD ROUNDS
+   Makes the corpus itself and does that one, for benchmarks/speed.sh, which
+   measures the CPU time from outside. Prints the size of the corpus.
+   benchmarks/summary takes medians and dispersion, and checks each checksum
+   against the number that the formula of the corpus gives. *)
+IMPORT CBOR, D := CBOR.Document, Bytes, Managed := Bytes.Managed, Buf, U := Bits.U64, C := IO.Console,
+       IO, Files := IO.Files, Process, Time, Fmt := IO.Fmt, Tx := Text;
+
+CONST
+  MaxInput = 1048576;
+  Records = 4000;
+  Size = 357055; Events = 64001; Found = 8019332;          (* of the corpus: see benchmarks/README.md *)
+
+VAR input, out: ARRAY MaxInput OF BYTE;
+    whole: BYTES;              (* the same as input, for CBOR.Document *)
+    n: INTEGER;
+    clock: Time.Clock;
+    tiers: ARRAY 3 OF ARRAY 8 OF BYTE; tierLen: ARRAY 3 OF INTEGER;
+    keys: ARRAY 9 * 1024 OF BYTE; kc: CBOR.KeyCheck;  (* KeyScratch: (depth 8 + 1) * keys 1024 *)
+    tierKey, tagsKey: ARRAY 4 OF BYTE;
+
+PROCEDURE Load(path: STRING): BOOLEAN;
+VAR f: Files.File; status, got: INTEGER; ok: BOOLEAN;
+BEGIN
+  n := 0; ok := Files.OpenRead(f, path) = IO.Ok;
+  IF ok THEN
+    REPEAT
+      status := Files.ReadSome(f, input, n, MaxInput - n, got); INC(n, got)
+    UNTIL (status # IO.Ok) OR (got = 0) OR (n = MaxInput);
+    ok := (status = IO.Ok) OR (status = IO.End);
+    status := Files.Close(f)
+  END;
+  IF ok THEN ok := Managed.Freeze(input, n, whole) = Managed.Ok END
+  RETURN ok & (n < MaxInput)
+END Load;
+
+PROCEDURE Limits(VAR limits: CBOR.Limits; deterministic: BOOLEAN);
+BEGIN
+  CBOR.Defaults(limits);
+  limits.depth := 8; limits.items := 1048576; limits.payload := 65536; limits.root := MaxInput;
+  IF deterministic THEN INCL(limits.policy, CBOR.Deterministic) END
+END Limits;
+
+(* Scan: every event of the corpus, in place. Checksum: event count. *)
+PROCEDURE Scan(deterministic: BOOLEAN): INTEGER;
+VAR r: CBOR.Reader; limits: CBOR.Limits; ev: CBOR.Event; live: Bytes.Range;
+    status, count: INTEGER; ok: BOOLEAN;
+BEGIN
+  Limits(limits, deterministic);
+  IF deterministic THEN
+    ok := CBOR.ResetKeyed(r, kc, keys, limits); ASSERT(ok);
+    live.start := 0; live.count := n; count := 0;
+    REPEAT status := CBOR.NextKeyed(r, kc, keys, input, live, TRUE, ev); INC(count) UNTIL status # CBOR.Ready
+  ELSE
+    ok := CBOR.Reset(r, limits); ASSERT(ok);
+    live.start := 0; live.count := n; count := 0;
+    REPEAT status := CBOR.Next(r, input, live, TRUE, ev); INC(count) UNTIL status # CBOR.Ready
+  END;
+  IF status # CBOR.End THEN count := -status END
+  RETURN count - 1
+END Scan;
+
+PROCEDURE PutText(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; src: ARRAY OF BYTE; len: INTEGER): INTEGER;
+VAR part: Bytes.Range;
+BEGIN part.start := 0; part.count := len RETURN CBOR.WriteText(dst, used, src, part) END PutText;
+
+(* Encode: rebuild the corpus from the record formula. Checksum: 1 if the
+   bytes equal the corpus, else 0. *)
+PROCEDURE Encode(): INTEGER;
+VAR i, j, v, used, s: INTEGER; name: ARRAY 14 OF BYTE; blob: ARRAY 32 OF BYTE;
+    part: Bytes.Range; same: BOOLEAN; whole: Bytes.Range; ok: BOOLEAN;
+BEGIN
+  used := 0; s := CBOR.WriteArray(out, used, Records);
+  name[0] := ORD("c"); name[1] := ORD("u"); name[2] := ORD("s"); name[3] := ORD("t");
+  name[4] := ORD("o"); name[5] := ORD("m"); name[6] := ORD("e"); name[7] := ORD("r"); name[8] := ORD("-");
+  part.start := 0; part.count := 32;
+  FOR i := 0 TO Records - 1 DO
+    v := i;
+    FOR j := 13 TO 9 BY -1 DO name[j] := ORD("0") + v MOD 10; v := v DIV 10 END;
+    FOR j := 0 TO 31 DO blob[j] := (7 * j + i) MOD 256 END;
+    s := s + CBOR.WriteMap(out, used, 6)
+      + CBOR.WriteInt(out, used, 1) + CBOR.WriteInt(out, used, i)
+      + CBOR.WriteInt(out, used, 2) + PutText(out, used, name, 14)
+      + CBOR.WriteInt(out, used, 3) + CBOR.WriteBytes(out, used, blob, part)
+      + CBOR.WriteInt(out, used, 4) + CBOR.WriteUInt64(out, used, U.WrapSubtract(U.Max, U.FromWord(i)))
+      + PutText(out, used, tagsKey, 4) + CBOR.WriteArray(out, used, 3)
+      + CBOR.WriteInt(out, used, i MOD 24) + CBOR.WriteInt(out, used, 24 + i MOD 200)
+      + CBOR.WriteInt(out, used, 1000 + i)
+      + PutText(out, used, tierKey, 4) + PutText(out, used, tiers[i MOD 3], tierLen[i MOD 3])
+  END;
+  same := FALSE;
+  IF (s = 0) & (used = n) THEN
+    whole.start := 0; whole.count := n;
+    ok := Bytes.EqualRange(out, whole, input, whole, same); ASSERT(ok)
+  END
+  RETURN ORD(same)
+END Encode;
+
+(* Tree: the document as one value. Checksum: how many records it has. *)
+PROCEDURE Tree(VAR d: D.Value): INTEGER;
+VAR err: D.Error; status: INTEGER;
+BEGIN
+  status := D.Parse(whole, d, err); IF status = D.Ok THEN status := D.Count(d) ELSE status := -status END
+  RETURN status
+END Tree;
+
+(* Lookup: per record, the id (integer key 1) and the tier (text key).
+   Checksum: sum of ids plus sum of tier lengths. *)
+PROCEDURE Lookup(d: D.Value): INTEGER;
+VAR rec: D.Value; i, sum: INTEGER;
+BEGIN
+  i := 0; sum := 0; WHILE D.Next(d, i, rec) DO INC(sum, D.IntOr(rec, "{1}", 0) + LEN(D.TextOr(rec, "tier", ""))) END
+  RETURN sum
+END Lookup;
+
+(* Serialize: the deterministic form of the whole document. Checksum: 1 if it
+   equals the corpus (which has that form), else 0. *)
+PROCEDURE Serialize(d: D.Value): INTEGER;
+BEGIN RETURN ORD(D.Format(d) = whole) END Serialize;
+
+PROCEDURE PutInt(VAR line: ARRAY OF BYTE; VAR used: INTEGER; v: INTEGER);
+VAR digits: ARRAY 24 OF BYTE; k: INTEGER; ok: BOOLEAN; r: Bytes.Range;
+BEGIN
+  k := Fmt.Decimal(digits, v); ASSERT(k > 0);
+  r.start := 0; r.count := k; ok := Buf.AppendRange(line, used, digits, r); ASSERT(ok);
+  ok := Buf.AppendByte(line, used, 32); ASSERT(ok)
+END PutInt;
+
+(* name rep ns checksum; timing stops before any formatting. *)
+PROCEDURE Report(name: STRING; rep: INTEGER; start: Time.Instant; checksum: INTEGER);
+VAR d: Time.Duration; ok: BOOLEAN; line: ARRAY 128 OF BYTE; used, i, sent, status: INTEGER;
+    all: Bytes.Range;
+BEGIN
+  ok := Time.Since(clock, start, d); ASSERT(ok);
+  used := 0;
+  FOR i := 0 TO LEN(name) - 1 DO ok := Buf.AppendByte(line, used, ORD(name[i])); ASSERT(ok) END;
+  ok := Buf.AppendByte(line, used, 32); ASSERT(ok);
+  PutInt(line, used, rep); PutInt(line, used, Time.InNanoseconds(d)); PutInt(line, used, checksum);
+  line[used - 1] := 10;
+  all.start := 0; all.count := used;
+  status := C.WriteAllRange(C.Stdout, line, all, sent); ASSERT(status = IO.Ok)
+END Report;
+
+PROCEDURE SetText(VAR dst: ARRAY OF BYTE; VAR len: INTEGER; s: STRING);
+VAR i: INTEGER;
+BEGIN len := LEN(s); FOR i := 0 TO len - 1 DO dst[i] := ORD(s[i]) END
+END SetText;
+
+(* One workload, so many times. FALSE if there is none of that name. *)
+PROCEDURE Only(name: STRING; rounds: INTEGER): BOOLEAN;
+VAR d: D.Value; i, ignored: INTEGER; known: BOOLEAN;
+BEGIN
+  known := (name = "scan") OR (name = "scan-det") OR (name = "encode") OR (name = "tree") OR (name = "lookup") OR (name = "serialize");
+  IF known THEN
+    ignored := Encode(); n := Size; input := out; ASSERT((Encode() = 1) & (Managed.Freeze(input, n, whole) = Managed.Ok));
+    IF (name = "lookup") OR (name = "serialize") THEN ASSERT(Tree(d) = Records) END;
+    FOR i := 1 TO rounds DO
+      IF name = "scan" THEN ASSERT(Scan(FALSE) = Events)
+      ELSIF name = "scan-det" THEN ASSERT(Scan(TRUE) = Events)
+      ELSIF name = "encode" THEN ASSERT(Encode() = 1)
+      ELSIF name = "tree" THEN ASSERT(Tree(d) = Records)
+      ELSIF name = "lookup" THEN ASSERT(Lookup(d) = Found)
+      ELSE ASSERT(Serialize(d) = 1) END
+    END;
+    ignored := C.PrintLine(Tx.FromInt(n) + " bytes")
+  END
+RETURN known
+END Only;
+
+PROCEDURE main*(): INTEGER;
+VAR path, arg: STRING; reps, rep, sum, status, k: INTEGER; start: Time.Instant; d: D.Value;
+    ignored: INTEGER;
+BEGIN
+  status := 1;
+  SetText(tiers[0], tierLen[0], "gold"); SetText(tiers[1], tierLen[1], "silver");
+  SetText(tiers[2], tierLen[2], "bronze"); SetText(tierKey, k, "tier"); SetText(tagsKey, k, "tags");
+  Time.System(clock);
+  IF (Process.ArgumentCount() # 2) OR (Process.Argument(0, path) # 0) OR (Process.Argument(1, arg) # 0) OR (Tx.ParseInt(arg, reps, k) # 0) THEN
+    ignored := C.PrintLine("usage: bench CORPUS REPS, or bench WORKLOAD ROUNDS")
+  ELSIF Only(path, reps) THEN status := 0
+  ELSIF Load(path) THEN
+    Time.Now(clock, start); Report("bytes", 0, start, n);
+    FOR rep := 0 TO reps - 1 DO
+      Time.Now(clock, start); sum := Scan(FALSE); Report("scan", rep, start, sum);
+      Time.Now(clock, start); sum := Scan(TRUE); Report("scan-det", rep, start, sum);
+      Time.Now(clock, start); sum := Encode(); Report("encode", rep, start, sum);
+      Time.Now(clock, start); sum := Tree(d); Report("tree", rep, start, sum);
+      Time.Now(clock, start); sum := Lookup(d); Report("lookup", rep, start, sum);
+      Time.Now(clock, start); sum := Serialize(d); Report("serialize", rep, start, sum)
+    END;
+    status := 0
+  ELSE ignored := C.PrintLine(path + " cannot be read")
+  END
+  RETURN status
+END main;
+END Main.

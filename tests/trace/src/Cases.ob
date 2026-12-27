@@ -1,0 +1,221 @@
+MODULE Cases;
+(* The inputs of the comparison: the examples of RFC 8949, boundaries of every rule, and random items, whole
+   and damaged. All in all 1689, always the same.
+   Source of the examples: RFC 8949, Concise Binary Object Representation (CBOR), C. Bormann and P. Hoffman,
+   December 2020, appendix A and appendix F.1, https://www.rfc-editor.org/rfc/rfc8949. Only the bytes are taken. *)
+IMPORT I := Items, L := Lines, Text;
+
+CONST Most = 2000; Seed = 20261218; Count* = 1689;
+
+VAR
+  count*: INTEGER; name*, policy*: ARRAY Most OF STRING; data*: ARRAY Most OF BYTES;
+  indefinite*, outcome*: ARRAY 100 OF STRING; hand*: INTEGER;      (* inputs with an outcome found by hand *)
+
+PROCEDURE Add(id, spec: STRING; input: BYTES);
+BEGIN name[count] := id; policy[count] := spec; data[count] := input; INC(count)
+END Add;
+
+PROCEDURE Hex(id, spec, input: STRING);
+BEGIN Add(id, spec, I.Hex(input))
+END Hex;
+
+(* The part of a list up to the next bar. FALSE at its end. *)
+PROCEDURE Next(list: STRING; VAR at: INTEGER; VAR part: STRING): BOOLEAN;
+VAR end: INTEGER; more: BOOLEAN;
+BEGIN
+  more := at < LEN(list);
+  IF more THEN end := Text.FindFrom(list, "|", at); IF end < 0 THEN end := LEN(list) END; ASSERT(Text.Substr(list, at, end - at, part)); at := end + 1 END
+RETURN more
+END Next;
+
+PROCEDURE Two(n: INTEGER): STRING;
+VAR s: STRING;
+BEGIN s := Text.FromInt(n); IF n < 10 THEN s := "0" + s END
+RETURN s
+END Two;
+
+(* RFC 8949, appendix A, in the order of its table. *)
+PROCEDURE AppendixA;
+VAR at, i: INTEGER; list, part: STRING;
+BEGIN
+  list := "00|01|0a|17|1818|1819|1864|1903e8|1a000f4240|1b000000e8d4a51000|1bffffffffffffffff|c249010000000000000000|3bffffffffffffffff|c349010000000000000000|20|29|3863|3903e7"
+    + "|f90000|f98000|f93c00|fb3ff199999999999a|f93e00|f97bff|fa47c35000|fa7f7fffff|fb7e37e43c8800759c|f90001|f90400|f9c400|fbc010666666666666"
+    + "|f97c00|f97e00|f9fc00|fa7f800000|fa7fc00000|faff800000|fb7ff0000000000000|fb7ff8000000000000|fbfff0000000000000"
+    + "|f4|f5|f6|f7|f0|f8ff|c074323031332d30332d32315432303a30343a30305a|c11a514b67b0|c1fb41d452d9ec200000|d74401020304|d818456449455446"
+    + "|d82076687474703a2f2f7777772e6578616d706c652e636f6d|40|4401020304|60|6161|6449455446|62225c|62c3bc|63e6b0b4|64f0908591"
+    + "|80|83010203|8301820203820405|98190102030405060708090a0b0c0d0e0f101112131415161718181819"
+    + "|a0|a201020304|a26161016162820203|826161a161626163|a56161614161626142616361436164614461656145"
+    + "|5f42010243030405ff|7f657374726561646d696e67ff|9fff|9f018202039f0405ffff|9f01820203820405ff|83018202039f0405ff|83019f0203ff820405"
+    + "|9f0102030405060708090a0b0c0d0e0f101112131415161718181819ff|bf61610161629f0203ffff|826161bf61626163ff|bf6346756ef563416d7421ff";
+  at := 0; i := 0;
+  WHILE Next(list, at, part) DO Hex("A" + Two(i) + "-full", "full", part); Hex("A" + Two(i) + "-bounded", "bounded", part); Hex("A" + Two(i) + "-det", "det", part); INC(i) END
+END AppendixA;
+
+(* RFC 8949, appendix F.1: data that is not well-formed. *)
+PROCEDURE AppendixF;
+
+  PROCEDURE Group(id, list: STRING);
+  VAR at, i: INTEGER; part: STRING;
+  BEGIN
+    at := 0; i := 0;
+    WHILE Next(list, at, part) DO Hex("F-" + id + Two(i) + "-full", "full", part); Hex("F-" + id + Two(i) + "-bounded", "bounded", part); INC(i) END
+  END Group;
+
+BEGIN
+  Group("head", "18|19|1a|1b|19 01|1a 01 02|1b 01 02 03 04 05 06 07|38|58|78|98|9a 01 ff 00|b8|d8|f8|f9 00|fa 00 00|fb 00 00 00");
+  Group("short", "41|61|5a ff ff ff ff 00|5b ff ff ff ff ff ff ff ff 01 02 03|7a ff ff ff ff 00|7b 7f ff ff ff ff ff ff ff 01 02 03");
+  Group("items", "81|81 81 81 81 81 81 81 81 81|82 00|a1|a2 01 02|a1 00|a2 00 00 00"); Group("tag", "c0");
+  Group("string", "5f 41 00|7f 61 00"); Group("open", "9f|9f 01 02|bf|bf 01 02 01 02|81 9f|9f 80 00|9f 9f 9f 9f 9f ff ff ff ff|9f 81 9f 81 9f 9f ff ff ff");
+  Group("reserved", "1c|1d|1e|3c|3d|3e|5c|5d|5e|7c|7d|7e|9c|9d|9e|bc|bd|be|dc|dd|de|fc|fd|fe"); Group("simple", "f8 00|f8 01|f8 18|f8 1f");
+  Group("chunk", "5f 00 ff|5f 21 ff|5f 61 00 ff|5f 80 ff|5f a0 ff|5f c0 00 ff|5f e0 ff|7f 41 00 ff"); Group("nested", "5f 5f 41 00 ff ff|7f 7f 61 00 ff ff");
+  Group("break", "ff"); Group("definite", "81 ff|82 00 ff|a1 ff|a1 ff 00|a1 00 ff|a2 00 00 ff|9f 81 ff|9f 82 9f 81 9f 9f ff ff ff ff");
+  Group("odd", "bf 00 ff|bf 00 00 00 ff"); Group("major", "1f|3f|df")
+END AppendixF;
+
+PROCEDURE Accepted;
+VAR at, i: INTEGER; part: STRING;
+BEGIN
+  at := 0; i := 0;
+  WHILE Next("17|1818|190100|20|3863|8201820203|1bffffffffffffffff|3bffffffffffffffff|1817|1817|61ff|ff", at, part) DO
+    IF i = 8 THEN Hex("T08-strict", "strict", part) ELSE Hex("T" + Two(i) + "-bounded", "bounded", part) END; INC(i)
+  END
+END Accepted;
+
+(* Every number at a boundary, in its shortest and in every longer form. *)
+PROCEDURE Widths;
+VAR major, i, k, v, width: INTEGER; id: STRING; tail, input: BYTES;
+
+  PROCEDURE Sized(n: INTEGER);
+  VAR i: INTEGER; many: BYTES;
+  BEGIN
+    many := I.Head(4, n); FOR i := 1 TO n DO many := many + I.Run(0, 1) END;
+    Add("WS" + Text.FromInt(n), "strict", I.Head(2, n) + I.Run(0, n)); Add("WT" + Text.FromInt(n), "strict", I.Head(3, n) + I.Run(ORD("x"), n)); Add("WA" + Text.FromInt(n), "strict", many)
+  END Sized;
+
+BEGIN
+  FOR k := 0 TO 2 DO
+    major := k; IF k = 2 THEN major := 6; tail := I.Run(0, 1) END;
+    FOR i := 0 TO 12 DO
+      CASE i OF
+        0: v := 0 | 1: v := 1 | 2: v := 23 | 3: v := 24 | 4: v := 255 | 5: v := 256 | 6: v := 65535 | 7: v := 65536 | 8: v := 0FFFFFFFFH | 9: v := 100000000H
+      | 10: v := 7FFFFFFFFFFFFFFFH | 11: v := ORD({63}) | 12: v := -1
+      END;
+      id := "W" + Text.FromInt(major) + "-" + Two(i); Add(id, "strict", I.Head(major, v) + tail);
+      FOR width := 0 TO 3 DO
+        IF ((width = 3) OR (v >= 0) & (v < LSL(1, 8 * LSL(1, width)))) & (LEN(I.Head(major, v)) # 1 + LSL(1, width)) THEN
+          input := I.Wide(32 * major + 24 + width, v, LSL(1, width)) + tail;
+          Add(id + "-w" + Text.FromInt(width) + "-strict", "strict", input); Add(id + "-w" + Text.FromInt(width) + "-bounded", "bounded", input)
+        END
+      END
+    END
+  END;
+  Sized(0); Sized(23); Sized(24); Sized(255); Sized(256)
+END Widths;
+
+(* Each limit just kept and just passed. *)
+PROCEDURE Limits;
+VAR i, k: INTEGER; id: STRING; part: BYTES;
+
+  PROCEDURE Numbers(count: INTEGER): BYTES;
+  VAR i: INTEGER; all: BYTES;
+  BEGIN all := I.Head(4, count); FOR i := 0 TO count - 1 DO all := all + I.Head(0, i) END
+  RETURN all
+  END Numbers;
+
+BEGIN
+  FOR i := 3 TO 5 DO
+    id := Text.FromInt(i); Add("L-arr" + id, "bounded,depth=4", I.Run(81H, i) + I.Run(0, 1)); Add("L-tag" + id, "bounded,depth=4", I.Run(0C1H, i) + I.Run(0, 1));
+    part := I.Hex(""); FOR k := 1 TO i DO part := part + I.Hex("a100") END; Add("L-map" + id, "bounded,depth=4", part + I.Run(0, 1))
+  END;
+  Hex("L-indefstr-depth", "full,depth=1", "815f4100ff");
+  FOR i := 4 TO 6 DO Add("L-items" + Text.FromInt(i), "bounded,items=5", Numbers(i - 1)) END;
+  Hex("L-items-map", "bounded,items=5", "a3000000000000"); Hex("L-items-map2", "bounded,items=5", "a200000000");
+  FOR i := 3 TO 5 DO
+    Add("L-payload" + Text.FromInt(i), "bounded,payload=4", I.Head(2, i) + I.Run(1, i)); Add("L-tpayload" + Text.FromInt(i), "bounded,payload=4", I.Head(3, i) + I.Run(ORD("y"), i))
+  END;
+  FOR i := 7 TO 9 DO Add("L-root" + Text.FromInt(i), "bounded,root=8", Numbers(i - 1)) END;
+  Hex("L-root-declared", "bounded,root=8", "4a0102"); Hex("L-root-seq", "seq,root=2", "820000820000");
+  Hex("L-huge-array", "full", "9bffffffffffffffff"); Hex("L-huge-map", "full", "bbffffffffffffffff"); Hex("L-map-half", "bounded,items=7", "a3"); Hex("L-map-half2", "bounded,items=8", "a4");
+  Hex("L-huge-bytes", "full", "5bffffffffffffffff01"); Hex("L-huge-text", "full", "7b7fffffffffffffff01");
+  Add("R-cert4096", "strict,payload=4096,root=4099", I.Head(2, 4096) + I.Run(0C5H, 4096)); Add("R-cert4097", "strict,payload=4096,root=4100", I.Head(2, 4097) + I.Run(0C5H, 4097));
+  Add("R-root4099", "strict,payload=4096,root=4098", I.Head(2, 4096) + I.Run(0C5H, 4096))
+END Limits;
+
+PROCEDURE Texts;
+VAR at, i: INTEGER; part: STRING; raw: BYTES;
+BEGIN
+  at := 0; i := 0; WHILE Next("c080|eda080|f4908080|c3|e282|ff|80|f888808080|fe", at, part) DO raw := I.Hex(part); Add("U-bad" + Text.FromInt(i), "bounded", I.Head(3, LEN(raw)) + raw); INC(i) END;
+  at := 0; i := 0; WHILE Next("c3bc|e6b0b4|f0908591|00|efbbbf|f48fbfbf", at, part) DO raw := I.Hex(part); Add("U-good" + Text.FromInt(i), "bounded", I.Head(3, LEN(raw)) + raw); INC(i) END;
+  Hex("U-chunk-split", "full", "7f61c361bcff"); Hex("U-chunks-ok", "full", "7f62c3bc6141ff")
+END Texts;
+
+PROCEDURE Sorted;
+VAR keys, values: ARRAY 7 OF BYTES; i, at: INTEGER; good, short: BYTES; part: STRING;
+BEGIN
+  keys[0] := I.Str("a"); keys[1] := I.Str("b"); keys[2] := I.Head(0, 10); keys[3] := I.Head(1, 0); keys[4] := I.Head(0, 24); keys[5] := I.Str("aa"); keys[6] := I.Hex("4100");
+  FOR i := 0 TO 6 DO values[i] := I.Head(0, i + 1) END; good := I.Map(keys, values, 7, FALSE); short := I.Map(keys, values, 7, TRUE);
+  Add("D-sorted", "det", good); Add("D-sorted-lf", "detlf", short); Add("D-lf-under-det", "det", short); Add("D-det-under-lf", "detlf", good);
+  Hex("D-dup", "det", "a2616101616102"); Hex("D-order", "det", "a2616201616102"); Hex("D-nested-key-ok", "det", "a2a1010200a1010300"); Hex("D-nested-key-dup", "det", "a2a1010200a1010200");
+  Hex("D-inner-order", "det", "a1a20200010000"); Hex("D-value-map", "det", "a201a20100020002a10000"); Hex("D-value-map-bad", "det", "a201a2020001000200"); Hex("D-array-key", "det", "a282010200820103 00");
+  Hex("D-key-budget", "det,keys=4", "a1646162636400"); Hex("D-key-budget-ok", "det,keys=5", "a1646162636400"); Hex("D-key-budget-nested", "det,keys=4", "a1a1636162630000");
+  Hex("D-indef", "det", "9fff"); Hex("D-nonmin", "det", "1817"); at := 0; i := 0;
+  WHILE Next("fa3f800000|fb3ff0000000000000|fa7fc00000|fa7fc00001|fb7ff8000000000000|fb7ff8000000000001|f97e01|fa00000001|fb3e70000000000000|fb3fb999999999999a|fa33800000|fb3810000000000000|f90001|fa38800000", at, part) DO
+    Hex("D-float" + Text.FromInt(i), "det", part); INC(i)
+  END
+END Sorted;
+
+PROCEDURE Others;
+VAR at: INTEGER; part: STRING;
+BEGIN
+  Hex("M-trailing", "bounded", "0000"); Hex("M-trailing-map", "bounded", "a0ff"); Hex("M-seq", "seq", "000102"); Hex("M-seq-trunc", "seq", "0082"); Hex("M-empty", "bounded", ""); Hex("M-empty-seq", "seq", "");
+  Hex("M-tagdepth", "full,depth=3", "c1c1c100"); Hex("M-tagdepth4", "full,depth=3", "c1c1c1c100"); Hex("M-undef-bounded", "bounded", "f7"); Hex("M-simple-bounded", "bounded", "f0");
+  Hex("M-simple-f820", "full", "f820"); Hex("M-break-tag", "full", "c1ff"); Hex("M-break-chunks", "full", "5f40ff"); Hex("M-indef-bounded", "bounded", "9fff"); Hex("M-indefstr-bounded", "bounded", "5fff");
+  (* RFC 8949, 3.4.3: a bignum is preferred only when no integer holds the number, and has no zero in front. *)
+  at := 0;
+  WHILE Next("c240|c34101|c24100|c2480100000000000000|c34800ffffffffffffff|c2490100000000000000|c249000100000000000000|c349010000000000000000|c25f4101ff|81c24100|a1c2410001|c2c34101|d8184100|c26161|c2490100000000|c249", at, part) DO
+    Hex("N-" + part + "-strict", "strict", part); Hex("N-" + part + "-det", "det", part); Hex("N-" + part + "-full", "full", part); Hex("N-" + part + "-bounded", "bounded", part)
+  END
+END Others;
+
+(* Indefinite lengths. The outcome under "full" was found by hand from RFC 8949, so Model is checked too. *)
+PROCEDURE Indefinite;
+VAR i: INTEGER;
+
+  PROCEDURE Rows(list, end: STRING);
+  VAR at: INTEGER; part: STRING;
+  BEGIN at := 0; WHILE Next(list, at, part) DO indefinite[hand] := part; outcome[hand] := end; INC(hand) END
+  END Rows;
+
+BEGIN
+  Rows("9fff|bfff|5fff|7fff|9f01ff|bf0102ff|5f4101ff|7f6161ff|5f40ff|7f60ff|5f4040ff|9f9fffff|9f9f9fffffff|9fbfffff|bf019fffff|bf9fff01ff|bf5fff7fffff|9f5fff7fffff|9f80a09fffff|829fff9fff|a19fff9fff|c29fff|d8189f01ff", ".");
+  Rows("9fc0c1ff", "!Malformed@3"); Rows("bf61610161629f0203ffff|9f018202039f04ffff", "."); Rows("ff", "!Malformed@0"); Rows("81ff|a1ff", "!Malformed@1"); Rows("a101ff|bf01ffff", "!Malformed@2");
+  Rows("9fffff", "!Trailing@2"); Rows("c0ff", "!Malformed@1"); Rows("5f41ffff", "."); Rows("5f41ff", "!Truncated@3"); Rows("5fffff", "!Trailing@2"); Rows("82ff01", "!Malformed@1"); Rows("9f81ffff", "!Malformed@2");
+  Rows("bf01ff", "!Malformed@2"); Rows("bf010203ff", "!Malformed@4"); Rows("bf9fffff", "!Malformed@3"); Rows("5f01ff|7f4161ff|5f5fffff|7f7fffff|5f6161ff", "!Malformed@1");
+  Rows("9f|bf|5f|7f", "!Truncated@1"); Rows("9f9fff", "!Truncated@3"); Rows("bf01", "!Truncated@2"); Rows("bf0102|5f4101", "!Truncated@3");
+  FOR i := 0 TO hand - 1 DO
+    Hex("I-" + indefinite[i] + "-full", "full", indefinite[i]); Hex("I-" + indefinite[i] + "-seq", "seq", indefinite[i]);
+    Hex("I-" + indefinite[i] + "-det", "det", indefinite[i]); Hex("I-" + indefinite[i] + "-bounded", "bounded", indefinite[i])
+  END
+END Indefinite;
+
+PROCEDURE Generated;
+VAR i: INTEGER; input: BYTES; id, spec: STRING;
+BEGIN
+  I.Seed(Seed);
+  FOR i := 0 TO 399 DO
+    input := I.Random(0); CASE I.Pick(4) OF 0: spec := "full" | 1: spec := "det" | 2: spec := "bounded" | 3: spec := "strict" END;
+    id := "G" + Text.FromInt(i); Add(id + "-" + spec, spec, input); IF I.Often() THEN Add(id + "m-full", "full", I.Damaged(input)) END
+  END
+END Generated;
+
+PROCEDURE Make*;
+BEGIN
+  count := 0; hand := 0; AppendixA; AppendixF; Accepted; Widths; Limits; Texts; Sorted; Others; Indefinite; Generated; ASSERT(count = Count)
+END Make;
+
+(* The policies and inputs as lines, as the runner of the first version read them. *)
+PROCEDURE Print*(VAR l: L.Line);
+VAR i: INTEGER;
+BEGIN l.n := 0; FOR i := 0 TO count - 1 DO L.Say(l, policy[i]); L.Say(l, " "); L.HexAll(l, data[i], 0, LEN(data[i])); L.Byte(l, 10) END
+END Print;
+END Cases.

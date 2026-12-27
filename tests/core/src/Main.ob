@@ -1,0 +1,64 @@
+MODULE Main;
+(* The reader and the writer without a heap. Find is the one of the README. *)
+IMPORT C := CBOR, Bytes;
+
+(* The integer that belongs to an integer key of the outer map, without a heap. FALSE if the key is not there or there twice, if
+   its value is no integer, or if the data is not one whole map. *)
+PROCEDURE Find(data: ARRAY OF BYTE; count, wanted: INTEGER; VAR value: INTEGER): BOOLEAN;
+VAR r: C.Reader; limits: C.Limits; e: C.Event; rest: Bytes.Range; status, items, key, found: INTEGER; here, map: BOOLEAN;
+BEGIN
+  C.Defaults(limits); ASSERT(C.Reset(r, limits));
+  rest.start := 0; rest.count := count; items := 0; found := 0; here := FALSE; map := FALSE;
+  REPEAT
+    status := C.Next(r, data, rest, TRUE, e);
+    IF status # C.Ready THEN                              (* the end, or a mistake *)
+    ELSIF e.depth = 0 THEN map := e.kind = C.Map
+    ELSIF e.depth = 1 THEN                                (* a key, its value, the next key: what is deeper belongs to one of them *)
+      IF ~ODD(items) THEN here := C.AsInt(e, key) & (key = wanted)
+      ELSIF here THEN IF C.AsInt(e, value) THEN INC(found) ELSE found := 2 END END;
+      INC(items)
+    END
+  UNTIL status # C.Ready
+RETURN map & (found = 1) & (status = C.End)
+END Find;
+
+PROCEDURE Set(VAR data: ARRAY OF BYTE; VAR count: INTEGER; a, b, c, d, e, f, g: INTEGER);
+BEGIN data[0] := a; data[1] := b; data[2] := c; data[3] := d; data[4] := e; data[5] := f; data[6] := g; count := 7
+END Set;
+
+(* 0, or the number of the first check that failed. *)
+PROCEDURE Finds(): INTEGER;
+VAR data: ARRAY 8 OF BYTE; n, x, bad: INTEGER;
+BEGIN
+  bad := 0;
+  Set(data, n, 0A2H, 1, 82H, 3, 4, 3, 5);                       (* {1: [3, 4], 3: 5} *)
+  IF ~Find(data, n, 3, x) OR (x # 5) THEN bad := 60 ELSIF Find(data, n, 1, x) THEN bad := 61 ELSIF Find(data, n, 4, x) THEN bad := 62
+  ELSIF Find(data, n - 1, 3, x) THEN bad := 63 END;
+  data[0] := 84H; IF (bad = 0) & Find(data, n, 3, x) THEN bad := 64 END;      (* an array *)
+  Set(data, n, 0A3H, 3, 5, 1, 2, 3, 5); IF (bad = 0) & Find(data, n, 3, x) THEN bad := 65 END;      (* the key twice *)
+  Set(data, n, 0A3H, 3, 5, 3, 60H, 1, 2); IF (bad = 0) & Find(data, n, 3, x) THEN bad := 66 END;     (* twice, the second with a text *)
+  Set(data, n, 0A3H, 3, 60H, 3, 5, 1, 2); IF (bad = 0) & Find(data, n, 3, x) THEN bad := 67 END
+RETURN bad
+END Finds;
+
+PROCEDURE main(): INTEGER;
+VAR input, output: ARRAY 2 OF BYTE; small: ARRAY 1 OF BYTE; r: C.Reader; limits: C.Limits; event: C.Event; live: Bytes.Range; used, value, result: INTEGER;
+BEGIN
+  result := 0; input[0] := 24; input[1] := 24;
+  C.Defaults(limits);
+  IF ~C.Reset(r, limits) THEN result := 40 END;
+  live.start := 0; live.count := 1;
+  IF (result = 0) & (C.Next(r, input, live, FALSE, event) # C.NeedMore) THEN result := 41 END;
+  live.count := 2;
+  IF (result = 0) & (C.Next(r, input, live, TRUE, event) # C.Ready) THEN result := 42 END;
+  IF (result = 0) & (~C.AsInt(event, value) OR (value # 24)) THEN result := 43 END;
+  IF (result = 0) & (C.Next(r, input, live, TRUE, event) # C.End) THEN result := 44 END;
+  used := 0; small[0] := 165;
+  IF (result = 0) & (C.WriteInt(small, used, 24) # C.NoSpace) THEN result := 45 END;
+  IF (result = 0) & ((used # 0) OR (small[0] # 165)) THEN result := 46 END;
+  IF (result = 0) & (C.WriteInt(output, used, 24) # C.Ok) THEN result := 47 END;
+  IF (result = 0) & ((used # 2) OR (output[0] # 24) OR (output[1] # 24)) THEN result := 48 END;
+  IF result = 0 THEN result := Finds() END
+RETURN result
+END main;
+END Main.

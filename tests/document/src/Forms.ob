@@ -1,0 +1,222 @@
+MODULE Forms;
+(* Random values, each written in the deterministic form and in two others that
+   mean the same. Nothing here uses the library. *)
+IMPORT Bytes, Managed := Bytes.Managed, Text;
+
+TYPE
+  Item* = RECORD
+    plain*: BYTES;             (* The deterministic form. *)
+    key*: BYTES;               (* The same without the sign of a zero and of a NaN: equal keys have equal ones. *)
+    one*, two*: BYTES;         (* Other forms. *)
+    kind: INTEGER
+  END;
+
+VAR state: INTEGER;
+
+PROCEDURE Seed*(n: INTEGER);
+BEGIN state := n
+END Seed;
+
+(* 0 to count - 1. *)
+PROCEDURE Pick*(count: INTEGER): INTEGER;
+BEGIN state := (state * 48271) MOD 2147483647
+RETURN state DIV 7 MOD count
+END Pick;
+
+(* Hexadecimal, blanks allowed. *)
+PROCEDURE Hex*(s: STRING): BYTES;
+VAR b: ARRAY 512 OF BYTE; i, n, digit: INTEGER; value: BYTES;
+BEGIN
+  n := 0;
+  FOR i := 0 TO LEN(s) - 1 DO
+    IF s[i] # " " THEN
+      digit := ORD(s[i]) - 48; IF digit > 9 THEN DEC(digit, 39) END;
+      IF ODD(n) THEN b[n DIV 2] := b[n DIV 2] * 16 + digit ELSE b[n DIV 2] := digit END; INC(n)
+    END
+  END;
+  ASSERT(~ODD(n)); ASSERT(Managed.Freeze(b, n DIV 2, value) = Managed.Ok)
+RETURN value
+END Hex;
+
+PROCEDURE Byte*(b: INTEGER): BYTES;
+VAR a: ARRAY 1 OF BYTE;
+BEGIN a[0] := b
+RETURN BYTES(a)
+END Byte;
+
+PROCEDURE Part*(b: BYTES; start, count: INTEGER): BYTES;
+VAR s: BYTES; i: INTEGER;
+BEGIN FOR i := start TO start + count - 1 DO s := s + Byte(b[i]) END
+RETURN s
+END Part;
+
+(* n in so many bytes, the highest first. *)
+PROCEDURE Wide(n, width: INTEGER): BYTES;
+VAR s: BYTES; i: INTEGER;
+BEGIN FOR i := width - 1 TO 0 BY -1 DO s := s + Byte(ASR(n, 8 * i) MOD 256) END
+RETURN s
+END Wide;
+
+(* n is 64 bits without a sign. size: 0 for the shortest, up to 4 for longer ones. *)
+PROCEDURE Head*(major, n, size: INTEGER): BYTES;
+VAR least: INTEGER; s: BYTES;
+BEGIN
+  IF (n < 0) OR (n >= 100000000H) THEN least := 4 ELSIF n >= 65536 THEN least := 3 ELSIF n >= 256 THEN least := 2 ELSIF n >= 24 THEN least := 1 ELSE least := 0 END;
+  IF size < least THEN size := least END;
+  IF size = 0 THEN s := Byte(32 * major + n) ELSE s := Byte(32 * major + 23 + size) + Wide(n, LSL(1, size - 1)) END
+RETURN s
+END Head;
+
+PROCEDURE Size(): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 0; IF Pick(3) = 0 THEN n := Pick(5) END
+RETURN n
+END Size;
+
+PROCEDURE Before(a, b: BYTES): BOOLEAN;
+VAR i: INTEGER; before: BOOLEAN;
+BEGIN
+  i := 0; WHILE (i < LEN(a)) & (i < LEN(b)) & (a[i] = b[i]) DO INC(i) END;
+  IF (i = LEN(a)) OR (i = LEN(b)) THEN before := LEN(a) < LEN(b) ELSE before := a[i] < b[i] END
+RETURN before
+END Before;
+
+(* A string in another form: a longer head, or in pieces, some of them empty. cut: the bytes of one character. *)
+PROCEDURE String(major: INTEGER; s: BYTES; cut: INTEGER): BYTES;
+VAR t: BYTES; at, n: INTEGER;
+BEGIN
+  IF Pick(2) = 0 THEN t := Head(major, LEN(s), Size()) + s
+  ELSE
+    t := Byte(32 * major + 31); at := 0;
+    WHILE at < LEN(s) DO n := Pick((LEN(s) - at) DIV cut + 1) * cut; t := t + Head(major, n, Size()) + Part(s, at, n); INC(at, n) END;
+    IF Pick(2) = 0 THEN t := t + Head(major, 0, Size()) END; t := t + Byte(255)
+  END
+RETURN t
+END String;
+
+(* A number of so many bytes as a bignum, with zeros in front. *)
+PROCEDURE Big(major: INTEGER; s: BYTES): BYTES;
+VAR i: INTEGER;
+BEGIN FOR i := 1 TO Pick(4) DO s := Byte(0) + s END
+RETURN Head(6, 2 + major, Size()) + String(2, s, 1)
+END Big;
+
+PROCEDURE Number(major, n: INTEGER): BYTES;
+VAR s: BYTES; width: INTEGER;
+BEGIN
+  IF Pick(4) > 0 THEN s := Head(major, n, Size())
+  ELSE
+    width := 0; WHILE (width < 8) & ((n < 0) OR (n >= LSL(1, 8 * width)) & (width < 7)) DO INC(width) END;
+    IF (width = 7) & (n >= LSL(1, 56)) THEN width := 8 END;
+    s := Big(major, Wide(n, width))
+  END
+RETURN s
+END Number;
+
+PROCEDURE Same(VAR x: Item; s: BYTES);
+BEGIN x.plain := s; x.key := s; x.one := s; x.two := s
+END Same;
+
+(* A float that has all three widths, or two, or one. *)
+PROCEDURE Float(VAR x: Item);
+VAR forms: ARRAY 3 OF BYTES; count, i: INTEGER; key: BYTES;
+
+  PROCEDURE Put(s: STRING);
+  BEGIN forms[count] := Hex(s); INC(count)
+  END Put;
+
+BEGIN
+  count := 0;
+  CASE Pick(12) OF
+    0: Put("f90000"); Put("fa00000000"); Put("fb0000000000000000")
+  | 1: Put("f98000"); Put("fa80000000"); Put("fb8000000000000000"); key := Hex("f90000")
+  | 2: Put("f97e00"); Put("fa7fc00000"); Put("fb7ff8000000000000")
+  | 3: Put("f9fe00"); Put("faffc00000"); Put("fbfff8000000000000"); key := Hex("f97e00")
+  | 4: Put("f97e01"); Put("fa7fc02000"); Put("fb7ff8040000000000")
+  | 5: Put("fbfff8000000000001"); key := Hex("fb7ff8000000000001")
+  | 6: Put("f97c00"); Put("fa7f800000"); Put("fb7ff0000000000000")
+  | 7: Put("f9fc00"); Put("faff800000"); Put("fbfff0000000000000")
+  | 8: Put("f93c00"); Put("fa3f800000"); Put("fb3ff0000000000000")
+  | 9: Put("fa47c35000"); Put("fb40f86a0000000000")
+  | 10: Put("fb3ff199999999999a")
+  | 11: Put("f90001"); Put("fa33800000"); Put("fb3e70000000000000")
+  END;
+  i := Pick(count); x.plain := forms[0]; x.one := forms[i]; x.two := forms[Pick(count)]; IF LEN(key) = 0 THEN key := forms[0] END; x.key := key
+END Float;
+
+(* Entries in the order of their deterministic bytes, or of their keys. *)
+PROCEDURE Sorted(VAR keys, values: ARRAY OF Item; count: INTEGER; byKey: BOOLEAN): BYTES;
+VAR order: ARRAY 8 OF INTEGER; i, k: INTEGER; s: BYTES;
+
+  PROCEDURE Form(x: Item): BYTES;
+  VAR s: BYTES;
+  BEGIN IF byKey THEN s := x.key ELSE s := x.plain END
+  RETURN s
+  END Form;
+
+BEGIN
+  s := Head(5, count, 0);
+  FOR i := 0 TO count - 1 DO
+    k := i; WHILE (k > 0) & Before(Form(keys[i]), Form(keys[order[k - 1]])) DO order[k] := order[k - 1]; DEC(k) END; order[k] := i
+  END;
+  FOR i := 0 TO count - 1 DO s := s + Form(keys[order[i]]) + Form(values[order[i]]) END
+RETURN s
+END Sorted;
+
+PROCEDURE Random*(depth: INTEGER; VAR x: Item);
+CONST Letters = "aZ0-.\"\\{[(= ";
+VAR n, m, count, i, k: INTEGER; s: BYTES; blank: Item; keys, values: ARRAY 5 OF Item; item: Item; t: STRING; fresh: BOOLEAN;
+
+  (* The entries from a random one on, and then the others. *)
+  PROCEDURE Entries(second: BOOLEAN): BYTES;
+  VAR s: BYTES; i, k, from: INTEGER; open: BOOLEAN;
+  BEGIN
+    open := Pick(2) = 0; IF open THEN s := Byte(191) ELSE s := Head(5, count, Size()) END;
+    IF count > 0 THEN from := Pick(count) END;
+    FOR i := 0 TO count - 1 DO k := (from + i) MOD count; IF second THEN s := s + keys[k].two + values[k].two ELSE s := s + keys[k].one + values[k].one END END;
+    IF open THEN s := s + Byte(255) END
+  RETURN s
+  END Entries;
+
+BEGIN
+  x := blank; IF depth > 0 THEN n := Pick(13) ELSE n := Pick(8) END;
+  CASE n OF
+    0, 1:
+      m := Pick(2);
+      CASE Pick(9) OF 0: k := 0 | 1: k := 1 | 2: k := 23 | 3: k := 24 | 4: k := 255 | 5: k := 65536 | 6: k := 7FFFFFFFFFFFFFFFH | 7: k := -1 | 8: k := Pick(1000000) END;
+      s := Head(m, k, 0); x.plain := s; x.key := s; x.one := Number(m, k); x.two := Number(m, k)
+  | 2:
+      FOR i := 1 TO Pick(6) DO s := s + Byte(Pick(256)) END;
+      x.plain := Head(2, LEN(s), 0) + s; x.key := x.plain; x.one := String(2, s, 1); x.two := String(2, s, 1)
+  | 3, 4:
+      IF Pick(3) = 0 THEN FOR i := 1 TO Pick(4) DO s := s + Text.Encode("\u{202e}\u{fc}") END ELSE FOR i := 1 TO Pick(5) DO t := t + STR(Letters[Pick(12)]) END; s := Text.Encode(t) END;
+      m := 1; IF t = "" THEN m := 5 END;
+      x.plain := Head(3, LEN(s), 0) + s; x.key := x.plain; x.one := String(3, s, m); x.two := String(3, s, m)
+  | 5: Float(x)
+  | 6: CASE Pick(6) OF 0: Same(x, Byte(244)) | 1: Same(x, Byte(245)) | 2: Same(x, Byte(246)) | 3: Same(x, Byte(247)) | 4: Same(x, Byte(224 + Pick(20))) | 5: Same(x, Byte(248) + Byte(32 + Pick(224))) END
+  | 7:
+      m := Pick(2); s := Byte(1 + Pick(255)); FOR i := 1 TO 8 + Pick(3) DO s := s + Byte(Pick(2) * 255) END;
+      x.plain := Byte(194 + m) + Head(2, LEN(s), 0) + s; x.key := x.plain; x.one := Big(m, s); x.two := Big(m, s)
+  | 8, 9:
+      count := Pick(5); x.plain := Head(4, count, 0); x.key := x.plain; m := Pick(2); n := Pick(2);
+      IF m = 0 THEN x.one := Byte(159) ELSE x.one := Head(4, count, Size()) END; IF n = 0 THEN x.two := Byte(159) ELSE x.two := Head(4, count, Size()) END;
+      FOR i := 1 TO count DO Random(depth - 1, item); x.plain := x.plain + item.plain; x.key := x.key + item.key; x.one := x.one + item.one; x.two := x.two + item.two END;
+      IF m = 0 THEN x.one := x.one + Byte(255) END; IF n = 0 THEN x.two := x.two + Byte(255) END
+  | 10, 11:
+      count := 0;
+      FOR i := 1 TO Pick(6) DO
+        Random(depth - 1, item); fresh := TRUE; FOR k := 0 TO count - 1 DO fresh := fresh & (keys[k].key # item.key) END;
+        IF fresh THEN keys[count] := item; Random(depth - 1, values[count]); INC(count) END
+      END;
+      x.plain := Sorted(keys, values, count, FALSE); x.key := Sorted(keys, values, count, TRUE); x.one := Entries(FALSE); x.two := Entries(TRUE)
+  | 12:
+      CASE Pick(5) OF 0: k := 0 | 1: k := 1 | 2: k := 24 | 3: k := 55799 | 4: k := -1 END;
+      Random(depth - 1, item); x.plain := Head(6, k, 0) + item.plain; x.key := Head(6, k, 0) + item.key; x.one := Head(6, k, Size()) + item.one; x.two := Head(6, k, Size()) + item.two
+  END
+END Random;
+
+(* The shorter or the first of two in the order of bytes. *)
+PROCEDURE IsBefore*(a, b: BYTES): BOOLEAN;
+RETURN Before(a, b)
+END IsBefore;
+END Forms.

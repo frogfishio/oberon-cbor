@@ -1,0 +1,304 @@
+MODULE Writing;
+(* Building and changing documents. The expected bytes come from Forms, which does not use the library. *)
+IMPORT D := CBOR.Document, F := Forms, T := Tell, Host, Text;
+
+CONST Keep = 0; Swap = 1; Drop = 2; Extra = 3;
+
+VAR beyond: BOOLEAN;                     (* The change is after a tag that no INTEGER holds. AddTag cannot write that, so there is nothing to compare with. *)
+
+(* The value that begins at the byte at is v or in it. *)
+PROCEDURE Has(v: D.Value; at: INTEGER): BOOLEAN;
+VAR i: INTEGER; item: D.Value; found: BOOLEAN;
+BEGIN found := D.Offset(v) = at; i := 0; WHILE ~found & D.Next(v, i, item) DO found := Has(item, at) END
+RETURN found
+END Has;
+
+(* Add v to b call by call. At the value that begins at the byte at, do something else: put item there, leave it out, or add one more at its end. *)
+PROCEDURE Copy(VAR b: D.Builder; v: D.Value; what, at: INTEGER; item: D.Value);
+VAR i, n, tag: INTEGER; x: REAL; s: STRING; data: BYTES; minus: BOOLEAN; key, w: D.Value;
+BEGIN
+  IF (what = Swap) & (D.Offset(v) = at) THEN D.AddValue(b, item)
+  ELSE
+    CASE D.Kind(v) OF
+      D.Integer:
+        IF D.GetInt(v, "", n) = D.Ok THEN D.AddInt(b, n) ELSE ASSERT(D.GetBig(v, "", minus, data) = D.Ok); D.AddBig(b, minus, F.Byte(0) + data) END
+    | D.Float: ASSERT(D.GetReal(v, "", x) = D.Ok); D.AddReal(b, x)
+    | D.Boolean: D.AddBool(b, D.BoolOr(v, "", FALSE))
+    | D.Null: D.AddNull(b)
+    | D.Undefined: D.AddUndefined(b)
+    | D.Simple: ASSERT(D.GetSimple(v, "", n) = D.Ok); D.AddSimple(b, n)
+    | D.String: D.AddText(b, D.TextOr(v, "", ""))
+    | D.ByteString: ASSERT(D.GetBytes(v, "", data) = D.Ok); D.AddBytes(b, data)
+    | D.Tagged:
+        IF D.GetTagged(v, "", tag, w) = D.Ok THEN D.AddTag(b, tag); i := 0; ASSERT(D.Next(v, i, w)); Copy(b, w, what, at, item)
+        ELSE D.AddValue(b, v); i := 0; IF (what # Keep) & D.Next(v, i, w) & Has(w, at) THEN beyond := TRUE END END
+    | D.Array:
+        D.BeginArray(b); i := 0; WHILE D.Next(v, i, w) DO IF (what # Drop) OR (D.Offset(w) # at) THEN Copy(b, w, what, at, item) END END;
+        IF (what = Extra) & (D.Offset(v) = at) THEN D.AddValue(b, item) END; D.EndArray(b)
+    | D.Map:
+        D.BeginMap(b); i := 0;
+        WHILE D.Next(v, i, w) DO
+          IF (what # Drop) OR (D.Offset(w) # at) THEN
+            ASSERT(D.KeyValue(w, key));
+            IF D.GetText(key, "", s) = D.Ok THEN D.AddKey(b, s) ELSIF D.GetInt(key, "", n) = D.Ok THEN D.AddLabel(b, n) ELSE D.AddKeyValue(b, key) END;
+            IF (what = Swap) & (D.Offset(w) = at) THEN D.AddValue(b, item) ELSE Copy(b, w, what, at, item) END
+          END
+        END;
+        IF (what = Extra) & (D.Offset(v) = at) THEN D.PutValue(b, "new key", item) END; D.EndMap(b)
+    END
+  END
+END Copy;
+
+(* data, in any form, is built again and gives plain. *)
+PROCEDURE Rebuild*(data, plain: BYTES);
+VAR v, w, none: D.Value; err: D.Error; b: D.Builder; out: BYTES;
+BEGIN
+  ASSERT(D.Parse(data, v, err) = D.Ok);
+  Copy(b, v, Keep, -1, none); T.Check((D.Finish(b, out, err) = D.Ok) & (out = plain) & (err.code = D.Ok), "it is built again", data);
+  Copy(b, v, Keep, -1, none); T.Check((D.FinishValue(b, w, err) = D.Ok) & (D.Format(w) = plain) & (D.ParseDeterministic(out, w, err) = D.Ok), "and read again", data)
+END Rebuild;
+
+(* Value number n of v and all that is in it, in the order of the input. *)
+PROCEDURE Pick(v: D.Value; VAR n: INTEGER; VAR found: D.Value);
+VAR i: INTEGER; item: D.Value;
+BEGIN IF n = 0 THEN found := v END; DEC(n); i := 0; WHILE (n >= 0) & D.Next(v, i, item) DO Pick(item, n, found) END
+END Pick;
+
+PROCEDURE Total(v: D.Value): INTEGER;
+VAR i, n: INTEGER; item: D.Value;
+BEGIN n := 1; i := 0; WHILE D.Next(v, i, item) DO n := n + Total(item) END
+RETURN n
+END Total;
+
+PROCEDURE Changes*(rounds: INTEGER);
+VAR i, n, status, compared, skipped: INTEGER; x, y: F.Item; v, w, t, item, part: D.Value; err: D.Error; b: D.Builder; expected, before, source: BYTES; path: STRING; inTag: BOOLEAN;
+
+  PROCEDURE Same(changed: D.Value; what: STRING);
+  BEGIN
+    T.Check((D.Finish(b, expected, err) = D.Ok) & (status = D.Ok) & (D.GetSource(changed, "", source) = D.Ok) & (D.Format(changed) = source) & (beyond OR (source = expected)), what + " at " + path, x.one);
+    T.Check((D.Format(v) = x.plain) & (D.Format(t) = before), what + " leaves the old values as they were", x.one);
+    IF beyond THEN INC(skipped) ELSE INC(compared) END; beyond := FALSE
+  END Same;
+
+BEGIN
+  beyond := FALSE; compared := 0; skipped := 0;
+  FOR i := 1 TO rounds DO
+    F.Random(4, x); F.Random(2, y); ASSERT((D.Parse(x.one, v, err) = D.Ok) & (D.Parse(y.two, item, err) = D.Ok));
+    Rebuild(x.one, x.plain);
+    n := F.Pick(Total(v)); Pick(v, n, t); path := D.Path(t); before := D.Format(t);
+    w := v; status := D.Set(w, path, item); Copy(b, v, Swap, D.Offset(t), item); Same(w, "Set");
+    IF path # "" THEN
+      w := v; status := D.Remove(w, path); inTag := path[LEN(path) - 1] = ")";
+      IF inTag THEN T.Check((status = D.WrongType) & (D.Format(w) = x.plain), "a tag keeps its value", x.one)
+      ELSE Copy(b, v, Drop, D.Offset(t), item); Same(w, "Remove"); T.Check(D.Count(w) >= 0, "Count", x.one) END
+    END;
+    IF (D.Kind(t) = D.Array) OR (D.Kind(t) = D.Map) THEN
+      IF D.Kind(t) = D.Array THEN path := path + "[" + Text.FromInt(D.Count(t)) + "]" ELSIF path = "" THEN path := "'new key'" ELSE path := path + ".'new key'" END;
+      w := v; status := D.Set(w, path, item); Copy(b, v, Extra, D.Offset(t), item); Same(w, "a new item");
+      (* the same in the part alone, which becomes a document *)
+      part := t; IF D.Kind(t) = D.Array THEN path := "[" + Text.FromInt(D.Count(t)) + "]" ELSE path := "'new key'" END;
+      status := D.Set(part, path, item); Copy(b, t, Extra, D.Offset(t), item);
+      T.Check((D.Finish(b, expected, err) = D.Ok) & (status = D.Ok) & (beyond OR (D.Format(part) = expected)) & (D.Path(part) = "") & (D.Format(v) = x.plain), "a part is changed alone", x.one); beyond := FALSE
+    END
+  END;
+  T.Check(compared > 20 * skipped, "too few are compared", expected); T.Told("changes: " + Text.FromInt(compared) + " compared, " + Text.FromInt(skipped) + " not")
+END Changes;
+
+(* Two values are the same in everything that can be asked. *)
+PROCEDURE Twins(root, a, b: D.Value): BOOLEAN;
+VAR i, k: INTEGER; x, y: D.Value; same: BOOLEAN; s, t: BYTES;
+BEGIN
+  same := (D.Kind(a) = D.Kind(b)) & (D.Count(a) = D.Count(b)) & (D.Offset(a) = D.Offset(b)) & (D.Path(a) = D.Path(b)) & (D.GetSource(a, "", s) = D.Ok) & (D.GetSource(b, "", t) = D.Ok) & (s = t);
+  IF same & D.KeyValue(a, x) THEN same := D.KeyValue(b, y) & Twins(x, x, y) END;
+  i := 0; k := 0; WHILE same & D.Next(a, i, x) DO same := D.Next(b, k, y) & Twins(root, x, y) & (D.Get(root, D.Path(x), y) = D.Ok) & (D.Offset(y) = D.Offset(x)) END
+RETURN same & ~D.Next(b, k, y)
+END Twins;
+
+(* Many changes of one document, one after the other. After the first one the library joins the old and the new; the result has to be the
+   same as that of reading it anew. *)
+PROCEDURE Chains*(rounds: INTEGER);
+VAR i, k, n, status, what: INTEGER; x, y: F.Item; v, w, t, item, fresh: D.Value; err: D.Error; b: D.Builder; expected, before: BYTES; path: STRING;
+BEGIN
+  beyond := FALSE;
+  FOR i := 1 TO rounds DO
+    F.Random(3, x); ASSERT(D.ParseDeterministic(x.plain, v, err) = D.Ok);
+    FOR k := 1 TO 12 DO
+      F.Random(F.Pick(3), y); ASSERT(D.Parse(y.two, item, err) = D.Ok); n := F.Pick(Total(v)); Pick(v, n, t); path := D.Path(t); before := D.Format(v); w := v; what := F.Pick(4);
+      IF what = Keep THEN what := Extra END;
+      IF (what = Extra) & (D.Kind(t) # D.Array) & ((D.Kind(t) # D.Map) OR (path # "")) THEN what := Swap END;
+      IF (what = Drop) & ((path = "") OR (path[LEN(path) - 1] = ")")) THEN what := Swap END;
+      IF what = Drop THEN status := D.Remove(w, path)
+      ELSIF what = Swap THEN status := D.Set(w, path, item)
+      ELSIF D.Kind(t) = D.Array THEN status := D.Set(w, path + "[" + Text.FromInt(D.Count(t)) + "]", item)
+      ELSE status := D.Set(w, "'new key'", item); IF D.Get(v, "'new key'", t) = D.Ok THEN what := Swap END END;
+      Copy(b, v, what, D.Offset(t), item);
+      T.Check((status = D.Ok) & (D.Finish(b, expected, err) = D.Ok) & (beyond OR (D.Format(w) = expected)), "a chain, at " + path, before); beyond := FALSE;
+      T.Check((D.ParseDeterministic(D.Format(w), fresh, err) = D.Ok) & Twins(w, w, fresh), "joined as if it was read, at " + path, before);
+      T.Check(D.Format(v) = before, "a chain leaves the old values as they were", before);
+      IF D.Offset(w) = 0 THEN v := w END
+    END
+  END;
+  T.Told("chains")
+END Chains;
+
+(* An array and a map in one document grow over the sizes where their heads and their places get longer, and shrink again. And a change
+   has to be much cheaper than reading: that is measured against reading, so that a busy machine does not matter. *)
+PROCEDURE Growing*;
+CONST Most = 300; Rounds = 60;
+VAR v, fresh: D.Value; err: D.Error; b: D.Builder; data, none: BYTES; i, n, reading, changing: INTEGER;
+
+  PROCEDURE Is(count: INTEGER);
+  VAR i: INTEGER;
+  BEGIN
+    D.BeginMap(b); D.AddKey(b, "list"); D.BeginArray(b); FOR i := 0 TO count - 1 DO D.AddInt(b, i * i) END; D.EndArray(b);
+    D.AddKey(b, "map"); D.BeginMap(b); FOR i := 0 TO count - 1 DO D.AddLabel(b, (i * 7919) MOD 100003); D.BeginArray(b); D.AddInt(b, i); D.EndArray(b) END; D.EndMap(b); D.EndMap(b);
+    T.Check((D.Finish(b, data, err) = D.Ok) & (D.Format(v) = data), "growing, at " + Text.FromInt(count), none);
+    IF count MOD 32 = 24 THEN T.Check((D.Parse(data, fresh, err) = D.Ok) & Twins(v, v, fresh), "growing, joined as if it was read", none) END
+  END Is;
+
+BEGIN
+  D.BeginMap(b); D.AddKey(b, "list"); D.BeginArray(b); D.EndArray(b); D.AddKey(b, "map"); D.BeginMap(b); D.EndMap(b); D.EndMap(b); ASSERT(D.FinishValue(b, v, err) = D.Ok);
+  FOR i := 0 TO Most - 1 DO
+    ASSERT((D.SetInt(v, "list[" + Text.FromInt(i) + "]", i * i) = D.Ok) & (D.SetInt(v, "map{" + Text.FromInt((i * 7919) MOD 100003) + "}[0]", i) = D.Ok)); Is(i + 1)
+  END;
+  FOR i := Most - 1 TO 0 BY -1 DO
+    ASSERT((D.Remove(v, "list[" + Text.FromInt(i) + "]") = D.Ok) & (D.Remove(v, "map{" + Text.FromInt((i * 7919) MOD 100003) + "}") = D.Ok)); Is(i)
+  END;
+  D.BeginMap(b); FOR i := 1 TO 2000 DO D.PutInt(b, "key " + Text.FromInt(i), i) END; D.EndMap(b); ASSERT(D.FinishValue(b, v, err) = D.Ok); data := D.Format(v);
+  reading := Host.Monotonic(); FOR i := 1 TO Rounds DO ASSERT(D.Parse(data, fresh, err) = D.Ok) END; reading := Host.Monotonic() - reading;
+  changing := Host.Monotonic(); FOR i := 1 TO Rounds DO ASSERT(D.SetInt(v, "'key " + Text.FromInt(i) + "'", -i) = D.Ok) END; changing := Host.Monotonic() - changing;
+  T.Check(changing < reading, "a change takes as long as reading", none);
+  n := D.Count(v); T.Check(n = 2000, "no key is lost", none); T.Told("growing, a change takes " + Text.FromInt(changing * 100 DIV reading) + " % of reading")
+END Growing;
+
+(* Calls from letters: [ ] { } and k a text key, l an integer key, i an integer, t a tag, v a value that nothing was read into, m a wrong tag. *)
+PROCEDURE Play(VAR b: D.Builder; calls: STRING);
+VAR i: INTEGER; none: D.Value;
+BEGIN
+  FOR i := 0 TO LEN(calls) - 1 DO
+    CASE calls[i] OF
+      "[": D.BeginArray(b) | "]": D.EndArray(b) | "{": D.BeginMap(b) | "}": D.EndMap(b)
+    | "k": D.AddKey(b, "k") | "l": D.AddLabel(b, 3) | "i": D.AddInt(b, 7) | "t": D.AddTag(b, 18) | "m": D.AddTag(b, -1)
+    | "v": D.AddValue(b, none) | "p": D.PutInt(b, "p", 7) | "s": D.AddSimple(b, 24)
+    END
+  END
+END Play;
+
+PROCEDURE Mistakes*;
+
+  PROCEDURE Says(calls, expected: STRING; code: INTEGER);
+  VAR b: D.Builder; data: BYTES; err: D.Error; v: D.Value; status: INTEGER;
+  BEGIN
+    data := F.Hex("abcd"); Play(b, calls); status := D.Finish(b, data, err);
+    T.Check((status = code) & (err.code = code) & (D.Explain(err) = expected), "after " + calls + " it says: " + D.Explain(err), data);
+    T.Check(data = F.Hex("abcd"), "a failed Finish changes nothing", data);
+    Play(b, "i"); T.Check((D.Finish(b, data, err) = D.Ok) & (data = F.Hex("07")) & (err.code = D.Ok), "and leaves the builder empty", data);
+    Play(b, calls); T.Check((D.FinishValue(b, v, err) = code) & (D.Kind(v) = D.None), "nor does a failed FinishValue", data)
+  END Says;
+
+BEGIN
+  Says("", "call 1: nothing was added", D.InvalidState);
+  Says("{i", "call 2: a value in a map needs a key before it", D.InvalidState);
+  Says("{ikik}", "call 2: a value in a map needs a key before it", D.InvalidState);
+  Says("{kk", "call 3: the key before this has no value", D.InvalidState);
+  Says("{k}", "call 3: the key before this has no value", D.InvalidState);
+  Says("{k", "call 3: the key before this has no value", D.InvalidState);
+  Says("k", "call 1: a key belongs only in a map", D.InvalidState);
+  Says("{k[ik", "call 5, in k: a key belongs only in a map", D.InvalidState);
+  Says("{k[i}", "call 5, in k: there is no map to end here", D.InvalidState);
+  Says("{ki]", "call 4: there is no array to end here", D.InvalidState);
+  Says("]", "call 1: there is no array to end here", D.InvalidState);
+  Says("[]]", "call 3: there is no array to end here", D.InvalidState);
+  Says("ii", "call 2: the document is already complete", D.InvalidState);
+  Says("[]k", "call 3: the document is already complete", D.InvalidState);
+  Says("[t]", "call 3, in [0]: the tag before this has no value", D.InvalidState);
+  Says("t", "call 2: the tag before this has no value", D.InvalidState);
+  Says("{ktk", "call 4, in k: the tag before this has no value", D.InvalidState);
+  Says("{t", "call 2: a value in a map needs a key before it", D.InvalidState);
+  Says("[i[", "call 4, in [1]: an array or a map is not ended", D.InvalidState);
+  Says("[v", "call 2: nothing was read into this value", D.InvalidState);
+  Says("m", "call 1: a tag cannot be below 0", D.InvalidValue);
+  Says("[s", "call 2: a simple value is 0 to 19 or 32 to 255", D.InvalidValue);
+  Says("{p{", "call 3: a value in a map needs a key before it", D.InvalidState);
+  Says("{kili{pp}", "call 6: a value in a map needs a key before it", D.InvalidState);
+  Says("{pip", "call 3: a value in a map needs a key before it", D.InvalidState);
+  Says("{k{pp}}", "in k: the key k.p is there twice", D.Duplicate);
+  Says("{k{pp}", "in k: the key k.p is there twice", D.Duplicate); Says("{pp", "call 4: an array or a map is not ended", D.InvalidState);
+  T.Told("mistakes")
+END Mistakes;
+
+(* One change and what comes of it, in the diagnostic notation. *)
+PROCEDURE Fixed*;
+VAR v, w, item: D.Value; err: D.Error; data: BYTES; x: REAL; b: D.Builder; none: D.Value; long: STRING; n: INTEGER;
+
+  PROCEDURE Sets(hex, path, expected: STRING);
+  VAR status: INTEGER; s: STRING; before: BYTES;
+  BEGIN
+    v := none; IF hex # "" THEN ASSERT(D.Parse(F.Hex(hex), v, err) = D.Ok) END; before := D.Format(v);
+    status := D.SetInt(v, path, 5); IF status = D.Ok THEN s := D.Diagnose(v) ELSE s := D.Describe(status); T.Check(D.Format(v) = before, "a failed Set changes nothing", before) END;
+    T.Check(s = expected, "Set " + path + " gives: " + s, before)
+  END Sets;
+
+  PROCEDURE Removes(hex, path, expected: STRING);
+  VAR status: INTEGER; s: STRING;
+  BEGIN
+    ASSERT(D.Parse(F.Hex(hex), v, err) = D.Ok); status := D.Remove(v, path); IF status = D.Ok THEN s := D.Diagnose(v) ELSE s := D.Describe(status) END;
+    T.Check(s = expected, "Remove " + path + " gives: " + s, F.Hex(hex))
+  END Removes;
+
+  PROCEDURE Shows(hex, expected: STRING);
+  BEGIN ASSERT(D.Parse(F.Hex(hex), v, err) = D.Ok); T.Check(D.Diagnose(v) = expected, "it shows: " + D.Diagnose(v), F.Hex(hex))
+  END Shows;
+
+BEGIN
+  Sets("", "", "5"); Sets("", "a", "{\"a\": 5}"); Sets("", "[0]", "[5]"); Sets("", "[1]", "there is no value at that path"); Sets("", "(18)", "18(5)"); Sets("", "{3}", "{3: 5}");
+  Sets("a0", "users[0].name", "{\"users\": [{\"name\": 5}]}"); Sets("a16161f6", "a.b", "{\"a\": {\"b\": 5}}"); Sets("f6", "[0]", "[5]"); Sets("f6", "[1]", "there is no value at that path");
+  Sets("a16161f7", "a.b", "the value has another type"); Sets("a1616101", "a.b", "the value has another type"); Sets("a1616101", "[0]", "the value has another type");
+  Sets("8101", "[1]", "[1, 5]"); Sets("8101", "[2]", "there is no value at that path"); Sets("9f01ff", "[1]", "[1, 5]"); Sets("8101", "[1][1]", "there is no value at that path");
+  Sets("d201", "(18)", "18(5)"); Sets("d201", "(17)", "there is no value at that path"); Sets("d2a0", "(18).a", "18({\"a\": 5})"); Sets("a0", "a.", "the path is not written correctly"); Sets("a0", "a[1].", "the path is not written correctly");
+  Sets("bf6162 01ff", "a", "{\"a\": 5, \"b\": 1}"); Sets("a16162 01", "{=f98000}", "{\"b\": 1, -0.0: 5}"); Sets("a1f98000 01", "{=f90000}", "{-0.0: 5}"); Sets("a0", "{=9f01ff}", "{[1]: 5}");
+  Sets("dbffffffffffffffff01", "(18446744073709551615)", "18446744073709551615(5)"); Sets("dbffffffffffffffffa0", "(18446744073709551615).a", "18446744073709551615({\"a\": 5})");
+  Sets("b800", "a", "{\"a\": 5}"); Sets("9800", "[0]", "[5]"); Sets("970102030405060708090a0b0c0d0e0f1011121314151617", "[23]", "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 5]");
+  Removes("a2616101616202", "a", "{\"b\": 2}"); Removes("bf616101616202ff", "b", "{\"a\": 1}"); Removes("83010203", "[1]", "[1, 3]"); Removes("9f0102ff", "[0]", "[2]"); Removes("8101", "[0]", "[]");
+  Removes("d201", "(18)", "the value has another type"); Removes("a0", "a", "there is no value at that path"); Removes("a0", "", ""); Removes("81a1616101", "[0].a", "[{}]"); T.Check(D.Count(v) = 1, "Count", data);
+  (* the other kinds *)
+  v := none; ASSERT((D.SetText(v, "t", "x") = D.Ok) & (D.SetReal(v, "r", 1.0) = D.Ok) & (D.SetBool(v, "b", TRUE) = D.Ok) & (D.SetNull(v, "n") = D.Ok) & (D.SetBytes(v, "y", F.Hex("01ff")) = D.Ok));
+  T.Check(D.Diagnose(v) = "{\"b\": true, \"n\": null, \"r\": 1.0, \"t\": \"x\", \"y\": h'01ff'}", "the other kinds: " + D.Diagnose(v), data);
+  w := v; T.Check((D.Set(v, "", v) = D.Ok) & (D.Format(v) = D.Format(w)) & (D.Set(v, "me", v) = D.Ok) & (D.Get(v, "me", item) = D.Ok) & (D.Format(item) = D.Format(w)), "a document in itself", D.Format(v));
+  T.Check((D.Set(v, "x", none) = D.InvalidState) & (D.Count(v) = 6), "Set with nothing", data);
+  (* a key of a document is one too *)
+  ASSERT((D.Parse(F.Hex("a1820102 03"), v, err) = D.Ok) & (D.Get(v, "{=820102}", item) = D.Ok) & D.KeyValue(item, w)); T.Check((D.SetInt(w, "[1]", 9) = D.Ok) & (D.Diagnose(w) = "[1, 9]") & (D.Diagnose(v) = "{[1, 2]: 3}"), "a key is changed alone", data);
+  (* what the builder takes *)
+  D.BeginArray(b); D.AddBig(b, TRUE, F.Hex("010000")); D.AddBig(b, TRUE, F.Hex("0000")); D.AddBig(b, FALSE, F.Hex("0005")); D.AddTag(b, 2); D.AddBytes(b, F.Hex("05")); D.AddInt(b, -9223372036854775807 - 1); D.EndArray(b);
+  T.Check((D.Finish(b, data, err) = D.Ok) & (data = F.Hex("8539ffff0005053b7fffffffffffffff")), "big numbers", data);
+  D.BeginMap(b); x := 0.0; D.PutReal(b, "a", -x); D.PutNull(b, "b"); D.PutBool(b, "c", FALSE); D.PutBytes(b, "d", F.Hex("")); D.PutText(b, "e", ""); D.EndMap(b);
+  T.Check((D.Finish(b, data, err) = D.Ok) & (data = F.Hex("a56161f980006162f66163f461644061 6560")), "Put", data);
+  (* longer than a block, with characters of two and three bytes across its end *)
+  long := ""; FOR n := 1 TO 200 DO long := long + "aü€" + Text.FromInt(n) END; D.AddText(b, long); T.Check((D.FinishValue(b, v, err) = D.Ok) & (D.TextOr(v, "", "") = long), "a long text", data);
+  (* the notation *)
+  Shows("c249010000000000000000", "2(h'010000000000000000')"); Shows("3bffffffffffffffff", "-18446744073709551616"); Shows("fb3ff199999999999a", "1.1"); Shows("fb7e37e43c8800759c", "1.0e+300"); Shows("f97e00", "NaN"); Shows("f9fc00", "-Infinity");
+  Shows("f0", "simple(16)"); Shows("f8ff", "simple(255)"); Shows("f7", "undefined"); Shows("83018202039f0405ff", "[1, [2, 3], [4, 5]]"); Shows("c11a514b67b0", "1(1363896240)"); Shows("6402e280ae", "\"\\u0002\\u202e\"");
+  T.Told("fixed changes")
+END Fixed;
+
+(* Arrays and maps at random, up and down around the depths where the builder moves its notes. A wrong note would let an EndMap meet an array. *)
+PROCEDURE Deep*;
+CONST Most = 100000;
+VAR maps: ARRAY Most OF BOOLEAN; level, k, goal: INTEGER; b: D.Builder; data: BYTES; v: D.Value; err: D.Error; limits: D.Limits;
+BEGIN
+  maps[0] := FALSE; D.BeginArray(b); level := 1;
+  FOR k := 1 TO 40 DO
+    CASE k MOD 8 OF 0: goal := 1 | 1: goal := 4100 | 2: goal := 2040 | 3: goal := 6200 | 4: goal := 4090 | 5: goal := 20000 | 6: goal := 6000 | 7: goal := 8200 END;
+    IF k = 39 THEN goal := Most END;
+    WHILE level < goal DO
+      IF maps[level - 1] THEN D.AddLabel(b, k) END;
+      maps[level] := F.Pick(2) = 0; IF maps[level] THEN D.BeginMap(b) ELSE D.BeginArray(b) END; INC(level)
+    END;
+    WHILE level > goal DO DEC(level); IF maps[level] THEN D.EndMap(b) ELSE D.EndArray(b) END END
+  END;
+  D.EndArray(b); T.Check(D.Finish(b, data, err) = D.Ok, "very deep: " + D.Explain(err), data);
+  D.Defaults(limits); limits.depth := Most; limits.entries := 100000000;
+  T.Check((D.ParseWithin(data, limits, v, err) = D.Ok) & (D.Format(v) = data), "and read again: " + D.Explain(err), data);
+  T.Told("deep building, " + Text.FromInt(LEN(data)) + " bytes")
+END Deep;
+END Writing.

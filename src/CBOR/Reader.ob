@@ -1,0 +1,418 @@
+MODULE CBOR;
+(* The resumable event reader. Check order (docs/CONTRACT.md):
+    1 reserved additional information         Malformed
+    2 chunk of the wrong kind in a string      Malformed
+    3 additional information 31               Malformed / Unsupported
+    4 head incomplete                          NeedMore / Truncated
+    5 two-byte simple value below 32           Malformed
+    6 float or simple value outside policy     Unsupported
+    7 head (or float) not shortest; under Strict a definite byte string
+      directly inside tag 2 or 3 of at most 8 bytes (RFC 8949 3.4.3:
+      the integer form is preferred)          NotMinimal
+    8 nesting                                  TooDeep
+    9 events and declared members              TooMany
+   10 declared payload or root size            TooLarge
+   11 payload incomplete                       NeedMore / Truncated
+   12 text not UTF-8; under Strict a bignum byte string with a leading
+      zero byte                                InvalidUTF8 / NotMinimal
+   13 root size and key budget                 TooLarge
+   14 deliver the event; a completed deterministic key is then compared
+      with the previous key of its map         OutOfOrder / Duplicate
+   A failed reader returns InvalidState until Reset. NeedMore and
+   InvalidRange change nothing.
+
+   Deterministic key checking keeps the encoded bytes of the previous key
+   of every open map, and of the key being read, in the caller's scratch
+   array (NextKeyed); the per-map bookkeeping is in KeyCheck. A map's
+   previous key sits at the map's base; the current key accumulates above
+   it. Keys nested inside an outer key are already part of the outer key's
+   captured bytes, so they are compared in place and never moved. *)
+IMPORT Bytes, Binary, U := Bits.U64, UTF8 := Text.UTF8;
+
+PROCEDURE WidthOf(ai: INTEGER): INTEGER;
+VAR w: INTEGER;
+BEGIN
+  IF ai < 24 THEN w := 0 ELSIF ai = 24 THEN w := 1 ELSIF ai = 25 THEN w := 2
+  ELSIF ai = 26 THEN w := 4 ELSIF ai = 27 THEN w := 8 ELSE w := 0 END
+  RETURN w
+END WidthOf;
+
+(* The argument at data[p] (the head byte) of the given width; the caller
+   has checked that 1 + width bytes are live. *)
+PROCEDURE Argument(data: ARRAY OF BYTE; p, ai, width: INTEGER): UINT64;
+VAR r: Bytes.Range; v, status: INTEGER; u: UINT64;
+BEGIN
+  r.start := p + 1; r.count := width;
+  IF width = 0 THEN v := ai; status := Binary.Ready
+  ELSIF width = 1 THEN status := Binary.TakeU8(data, r, v)
+  ELSIF width = 2 THEN status := Binary.TakeU16BE(data, r, v)
+  ELSIF width = 4 THEN status := Binary.TakeU32BE(data, r, v)
+  ELSE status := Binary.TakeU64BE(data, r, u); v := U.ToWord(u)
+  END;
+  ASSERT(status = Binary.Ready)
+  RETURN U.FromWord(v)
+END Argument;
+
+(* The kind of an event of the major types below 7. *)
+PROCEDURE KindOf(major: INTEGER): INTEGER;
+VAR kind: INTEGER;
+BEGIN
+  CASE major OF
+    0: kind := Unsigned
+  | 1: kind := Negative
+  | 2: kind := ByteString
+  | 3: kind := String
+  | 4: kind := Array
+  | 5: kind := Map
+  | 6: kind := Tagged
+  ELSE kind := Simple END
+  RETURN kind
+END KindOf;
+
+(* Shortest head: an argument that fits a narrower field is not minimal. *)
+PROCEDURE MinimalHead(width: INTEGER; arg: UINT64): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  IF width = 0 THEN ok := TRUE
+  ELSIF width = 1 THEN ok := arg >= U.FromWord(24)   (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF width = 2 THEN ok := arg >= U.FromWord(256)   (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF width = 4 THEN ok := arg >= U.FromWord(65536)   (* LIMITS.md#fixed-by-the-standard *)
+  ELSE ok := arg >= U.FromWord(4294967296)   (* LIMITS.md#fixed-by-the-standard *)
+  END
+  RETURN ok
+END MinimalHead;
+
+(* Stop with status at stream offset; the reader is failed. *)
+PROCEDURE Fail(VAR r: Reader; status, offset: INTEGER): INTEGER;
+BEGIN
+  IF status # NeedMore THEN r.state := Failed; r.errorAt := offset END
+  RETURN status
+END Fail;
+
+PROCEDURE CompareKeys(lengthFirst: BOOLEAN; keys: ARRAY OF BYTE; a, alen, b, blen: INTEGER): INTEGER;
+VAR left, right: Bytes.Range; order: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF lengthFirst & (alen # blen) THEN
+    IF alen < blen THEN order := -1 ELSE order := 1 END
+  ELSE
+    left.start := a; left.count := alen; right.start := b; right.count := blen;
+    ok := Bytes.CompareRange(keys, left, keys, right, order);
+    ASSERT(ok)
+  END
+  RETURN order
+END CompareKeys;
+
+(* The key of the map at nesting level i has just completed. *)
+PROCEDURE FinishKey(VAR k: KeyCheck; VAR keys: ARRAY OF BYTE; lengthFirst: BOOLEAN; i: INTEGER): INTEGER;
+VAR status, len, order: INTEGER; ok: BOOLEAN;
+BEGIN
+  status := Ready;
+  len := k.capTop - k.levels[i].keyStart;
+  IF k.levels[i].prevLen >= 0 THEN
+    order := CompareKeys(lengthFirst, keys, k.levels[i].prevStart, k.levels[i].prevLen, k.levels[i].keyStart, len);
+    IF order = 0 THEN status := Duplicate ELSIF order > 0 THEN status := OutOfOrder END
+  END;
+  IF status = Ready THEN
+    k.levels[i].keyMode := FALSE; DEC(k.capDepth);
+    IF k.capDepth = 0 THEN
+      IF k.levels[i].keyStart # k.levels[i].base THEN
+        ok := Bytes.Move(keys, k.levels[i].keyStart, len, k.levels[i].base); ASSERT(ok)
+      END;
+      k.levels[i].prevStart := k.levels[i].base; k.levels[i].prevLen := len;
+      k.capTop := k.levels[i].base + len
+    ELSE k.levels[i].prevStart := k.levels[i].keyStart; k.levels[i].prevLen := len
+    END
+  END
+  RETURN status
+END FinishKey;
+
+(* An item just completed at the current depth: report key completion to a
+   deterministic map, close definite containers and tags that are now full
+   and mark a completed root. Counts closed containers in ev. *)
+PROCEDURE ItemDone(VAR r: Reader; VAR k: KeyCheck; VAR keys: ARRAY OF BYTE; VAR ev: Event): INTEGER;
+VAR status: INTEGER; done, det: BOOLEAN;
+BEGIN
+  status := Ready; done := FALSE; det := Deterministic IN r.limits.policy;
+  WHILE (status = Ready) & ~done DO
+    IF r.depth = 0 THEN ev.complete := TRUE; r.rootDone := TRUE; done := TRUE
+    ELSE
+      IF det & k.levels[r.depth - 1].keyMode & ODD(r.frames[r.depth - 1].started) THEN
+        status := FinishKey(k, keys, LengthFirst IN r.limits.policy, r.depth - 1)
+      END;
+      IF status = Ready THEN
+        IF ~r.frames[r.depth - 1].indefinite & (r.frames[r.depth - 1].left = 0) THEN
+          IF det & (r.frames[r.depth - 1].major = ofMap) & (k.capDepth = 0) THEN
+            k.capTop := k.levels[r.depth - 1].base
+          END;
+          DEC(r.depth); INC(ev.closed)
+        ELSE done := TRUE
+        END
+      END
+    END
+  END
+  RETURN status
+END ItemDone;
+
+PROCEDURE Push(VAR r: Reader; VAR k: KeyCheck; major: INTEGER; indefinite: BOOLEAN; left: INTEGER);
+BEGIN
+  r.frames[r.depth].major := major; r.frames[r.depth].indefinite := indefinite;
+  r.frames[r.depth].left := left; r.frames[r.depth].started := 0;
+  r.frames[r.depth].bignum := FALSE;
+  IF Deterministic IN r.limits.policy THEN
+    k.levels[r.depth].keyMode := FALSE; k.levels[r.depth].base := k.capTop;
+    k.levels[r.depth].prevLen := -1
+  END;
+  INC(r.depth)
+END Push;
+
+(* Read the next event. data holds the stream bytes from the reader's
+   current offset at remaining.start through remaining.count bytes. final
+   says that no bytes follow them. On Ready the event's bytes are consumed
+   from remaining. *)
+PROCEDURE Step(VAR r: Reader; VAR k: KeyCheck; VAR keys: ARRAY OF BYTE;
+               data: ARRAY OF BYTE; VAR remaining: Bytes.Range;
+               final: BOOLEAN; VAR ev: Event): INTEGER;
+VAR status, p, avail, at, ib, major, ai, width, len, size, items, left,
+    rootStart, kind, top, errAt: INTEGER;
+    arg: UINT64; e: Event; ok, opens, isBreak, chunk, startsKey, capture: BOOLEAN;
+    pol: SET; part: Bytes.Range;
+BEGIN
+  status := Ready;
+  IF r.state # Running THEN status := InvalidState
+  ELSIF ~Bytes.ValidRange(LEN(data), remaining.start, remaining.count) THEN
+    status := InvalidRange
+  ELSE
+    pol := r.limits.policy; p := remaining.start; avail := remaining.count;
+    at := r.consumed; top := r.depth - 1;
+    IF (r.depth = 0) & r.rootDone & ~(Sequence IN pol) THEN
+      IF avail > 0 THEN status := Fail(r, Trailing, at)
+      ELSIF final THEN status := End
+      ELSE status := NeedMore
+      END
+    ELSIF avail = 0 THEN
+      IF ~final THEN status := NeedMore
+      ELSIF (r.depth = 0) & (r.rootDone OR (Sequence IN pol)) THEN status := End
+      ELSE status := Fail(r, Truncated, at)
+      END
+    ELSE
+      ib := data[p]; major := ib DIV 32; ai := ib MOD 32;
+      isBreak := (major = 7) & (ai = 31);
+      chunk := (top >= 0) & ((r.frames[top].major = ofBytes) OR (r.frames[top].major = ofString))
+               & ~isBreak;
+      (* 1 - 3 *)
+      IF (ai >= 28) & (ai <= 30) THEN status := Fail(r, Malformed, at)   (* LIMITS.md#fixed-by-the-standard *)
+      ELSIF chunk & ((major # r.frames[top].major) OR (ai = 31)) THEN status := Fail(r, Malformed, at)
+      ELSIF ai = 31 THEN
+        IF (major <= 1) OR (major = 6) THEN status := Fail(r, Malformed, at)
+        ELSIF isBreak THEN
+          IF (top < 0) OR ~r.frames[top].indefinite
+             OR ((r.frames[top].major = ofMap) & ODD(r.frames[top].started)) THEN
+            status := Fail(r, Malformed, at)
+          END
+        ELSIF ~(Indefinite IN pol) THEN status := Fail(r, Unsupported, at)
+        END
+      END;
+      IF status = Ready THEN
+        width := WidthOf(ai); size := 1 + width;
+        (* 4 *)
+        IF avail < size THEN
+          IF final THEN status := Fail(r, Truncated, at) ELSE status := NeedMore END
+        ELSE
+          IF ai = 31 THEN arg := U.FromWord(0) ELSE arg := Argument(data, p, ai, width) END;
+          kind := KindOf(major);
+          IF major = 7 THEN
+            IF isBreak THEN kind := Break
+            ELSIF width >= 2 THEN kind := Float   (* LIMITS.md#fixed-by-the-standard *)
+            ELSIF arg = U.FromWord(20) THEN kind := Boolean
+            ELSIF arg = U.FromWord(21) THEN kind := Boolean
+            ELSIF arg = U.FromWord(22) THEN kind := Null
+            ELSIF arg = U.FromWord(23) THEN kind := Undefined
+            ELSE kind := Simple
+            END;
+            (* 5, 6, 7 *)
+            IF (ai = 24) & (arg < U.FromWord(32)) THEN status := Fail(r, Malformed, at)   (* LIMITS.md#fixed-by-the-standard *)
+            ELSIF kind = Float THEN
+              IF ~(Floats IN pol) THEN status := Fail(r, Unsupported, at)
+              ELSIF (Deterministic IN pol) & ~PreferredFloat(width, arg) THEN
+                status := Fail(r, NotMinimal, at)
+              END
+            ELSIF ((kind = Undefined) OR (kind = Simple)) & ~(Simples IN pol) THEN
+              status := Fail(r, Unsupported, at)
+            END
+          ELSIF (Strict IN pol) & (ai # 31) & ~MinimalHead(width, arg) THEN
+            status := Fail(r, NotMinimal, at)
+          ELSIF (Strict IN pol) & (major = 2) & (ai # 31) & (top >= 0) & r.frames[top].bignum
+                & (arg <= U.FromWord(8)) THEN   (* LIMITS.md#fixed-by-the-standard *)
+            status := Fail(r, NotMinimal, at)
+          END
+        END
+      END;
+      IF status = Ready THEN
+        opens := (major >= 4) & (major <= 6) OR (ai = 31) & (major >= 2) & (major <= 5);   (* LIMITS.md#fixed-by-the-standard *)
+        IF r.depth = 0 THEN items := 0; rootStart := at ELSE items := r.items; rootStart := r.rootStart END;
+        (* 8, 9 *)
+        IF opens & (r.depth + 1 > r.limits.depth) THEN status := Fail(r, TooDeep, at)
+        ELSIF ~isBreak & (items + 1 > r.limits.items) THEN status := Fail(r, TooMany, at)
+        ELSE
+          IF ~isBreak THEN INC(items) END;
+          left := r.limits.items - items;
+          IF (major = 4) & (ai # 31) & (arg > U.FromWord(left)) THEN status := Fail(r, TooMany, at)
+          ELSIF (major = 5) & (ai # 31) & (arg > U.FromWord(left DIV 2)) THEN status := Fail(r, TooMany, at)
+          END
+        END
+      END;
+      len := 0;
+      IF (status = Ready) & ((major = 2) OR (major = 3)) & (ai # 31) THEN
+        (* 10 - 12 *)
+        IF arg > U.FromWord(r.limits.payload) THEN status := Fail(r, TooLarge, at)
+        ELSE
+          len := U.ToWord(arg);
+          IF len > r.limits.root - (at - rootStart) - size THEN status := Fail(r, TooLarge, at)
+          ELSIF avail - size < len THEN
+            IF final THEN status := Fail(r, Truncated, at) ELSE status := NeedMore END
+          ELSIF (major = 3) & ~(RawText IN pol) THEN
+            part.start := p + size; part.count := len;
+            IF UTF8.Validate(data, part, errAt) # UTF8.Ok THEN status := Fail(r, InvalidUTF8, at) END
+          ELSIF (Strict IN pol) & (major = 2) & (top >= 0) & r.frames[top].bignum & (data[p + size] = 0) THEN
+            status := Fail(r, NotMinimal, at)
+          END
+        END
+      END;
+      IF status = Ready THEN
+        size := size + len;
+        (* 13 *)
+        startsKey := (Deterministic IN pol) & (top >= 0) & ~isBreak & ~chunk
+                     & (r.frames[top].major = ofMap) & ~ODD(r.frames[top].started);
+        capture := (Deterministic IN pol) & ((k.capDepth > 0) OR startsKey);
+        IF at + size - rootStart > r.limits.root THEN status := Fail(r, TooLarge, at)
+        ELSIF capture & (k.capDepth > 0) & (k.capTop + size - k.capBase > r.limits.keys) THEN
+          status := Fail(r, TooLarge, k.capOffset)
+        ELSIF capture & (k.capDepth = 0) & (size > r.limits.keys) THEN
+          status := Fail(r, TooLarge, at)
+        END
+      END;
+      IF status = Ready THEN
+        (* 14: commit *)
+        IF r.depth = 0 THEN r.rootStart := at; r.rootDone := FALSE END;
+        r.items := items;
+        e.kind := kind; e.arg := arg; e.width := width;
+        e.indefinite := (ai = 31) & ~isBreak; e.chunk := chunk;
+        e.depth := r.depth; e.offset := at; e.size := size;
+        e.head.start := p; e.head.count := 1 + width;
+        e.payload.start := p + 1 + width; e.payload.count := len;
+        e.closed := 0; e.complete := FALSE;
+        IF startsKey THEN
+          IF k.capDepth = 0 THEN k.capBase := k.capTop; k.capOffset := at END;
+          k.levels[top].keyMode := TRUE; k.levels[top].keyStart := k.capTop;
+          k.levels[top].keyOffset := at; INC(k.capDepth)
+        END;
+        IF capture THEN
+          ok := Bytes.Copy(data, p, size, keys, k.capTop); ASSERT(ok);
+          INC(k.capTop, size)
+        END;
+        IF isBreak THEN
+          (* no breaks under Deterministic: indefinite lengths are excluded *)
+          DEC(r.depth); e.closed := 1;
+          status := ItemDone(r, k, keys, e)
+        ELSE
+          IF (top >= 0) & ~chunk THEN
+            INC(r.frames[top].started);
+            IF ~r.frames[top].indefinite THEN DEC(r.frames[top].left) END
+          END;
+          IF opens THEN
+            IF major = 6 THEN
+              Push(r, k, ofTag, FALSE, 1);
+              r.frames[r.depth - 1].bignum := (arg = U.FromWord(2)) OR (arg = U.FromWord(3))
+            ELSIF ai = 31 THEN Push(r, k, major, TRUE, 0)
+            ELSIF major = 4 THEN Push(r, k, ofArray, FALSE, U.ToWord(arg))
+            ELSE Push(r, k, ofMap, FALSE, 2 * U.ToWord(arg))
+            END;
+            IF ~r.frames[r.depth - 1].indefinite & (r.frames[r.depth - 1].left = 0) THEN
+              DEC(r.depth); INC(e.closed); status := ItemDone(r, k, keys, e)
+            END
+          ELSIF ~chunk THEN status := ItemDone(r, k, keys, e)
+          END
+        END;
+        IF status = Ready THEN
+          INC(remaining.start, size); DEC(remaining.count, size);
+          INC(r.consumed, size); r.level := r.depth; ev := e
+        ELSE status := Fail(r, status, k.levels[r.depth - 1].keyOffset)
+        END
+      END
+    END
+  END
+  RETURN status
+END Step;
+
+(** Read one event. The input that was not read yet is in data[remaining.start], for remaining.count bytes. `final`
+    says that no more will come after it.
+    Ready: `ev` is the event, and `remaining` begins after it. End: the value is complete. NeedMore: only if `final`
+    is FALSE. Every other status means that the input is refused: `ErrorAt` says where, and each further call gives
+    InvalidState until a Reset. InvalidRange, for a `remaining` outside of `data`, changes nothing.
+    InvalidState also for a reader that was begun with `ResetKeyed` or `ResetWithStack`. *)
+PROCEDURE Next*(VAR r: Reader; data: ARRAY OF BYTE; VAR remaining: Bytes.Range;
+                final: BOOLEAN; VAR ev: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF r.keyed OR (r.deepest > 0) THEN status := InvalidState
+  ELSE
+    (* without Deterministic, Step never touches the key state *)
+    status := Step(r, unkeyed, noKeys, data, remaining, final, ev)
+  END
+  RETURN status
+END Next;
+
+(** As `Next`, for a reader that was begun with `ResetKeyed`. Give it the same `k` and `scratch`. InvalidState, and
+    nothing changes, for the `k` of another reader or a `scratch` of another length. With OutOfOrder and Duplicate,
+    `ErrorAt` is where the key begins. *)
+PROCEDURE NextKeyed*(VAR r: Reader; VAR k: KeyCheck; VAR scratch: ARRAY OF BYTE;
+                     data: ARRAY OF BYTE; VAR remaining: Bytes.Range;
+                     final: BOOLEAN; VAR ev: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~r.keyed OR (k.serial # r.serial) OR (LEN(scratch) # k.size) THEN status := InvalidState
+  ELSE status := Step(r, k, scratch, data, remaining, final, ev)
+  END
+  RETURN status
+END NextKeyed;
+
+(* Step sees at most MaxDepth open items: those from r.below on. *)
+PROCEDURE SetBelow(VAR r: Reader; below: INTEGER);
+BEGIN
+  r.below := below; r.limits.depth := r.deepest - below;
+  IF r.limits.depth > MaxDepth THEN r.limits.depth := MaxDepth END
+END SetBelow;
+
+(* Next for a reader started with ResetWithStack, with the same stack, unchanged
+   in between. A stack shorter than the depth limit gives InvalidState and
+   changes nothing.
+   The reader keeps the innermost open items itself. Half of them go to the
+   stack when there is no room for one more, and come back when none is left. *)
+(** As `Next`, for a reader that was begun with `ResetWithStack`. Give it the same `stack`, unchanged. InvalidState,
+    and nothing changes, if it is shorter than the limit for the depth. *)
+PROCEDURE NextWithStack*(VAR r: Reader; VAR stack: ARRAY OF Frame; data: ARRAY OF BYTE;
+                         VAR remaining: Bytes.Range; final: BOOLEAN; VAR ev: Event): INTEGER;
+CONST Half = MaxDepth DIV 2;   (* LIMITS.md#depth-inside-a-reader *)
+VAR status, i: INTEGER;
+BEGIN
+  IF (r.deepest = 0) OR (LEN(stack) < r.deepest) THEN status := InvalidState
+  ELSE
+    IF (r.depth = MaxDepth) & (r.deepest - r.below > MaxDepth) THEN
+      FOR i := 0 TO Half - 1 DO stack[r.below + i] := r.frames[i]; r.frames[i] := r.frames[Half + i] END;
+      DEC(r.depth, Half); SetBelow(r, r.below + Half)
+    END;
+    status := Step(r, unkeyed, noKeys, data, remaining, final, ev);
+    IF status = Ready THEN
+      INC(ev.depth, r.below);
+      WHILE ev.complete & (r.below > 0) DO    (* complete among those that Step saw *)
+        SetBelow(r, r.below - Half); r.depth := Half;
+        FOR i := 0 TO Half - 1 DO r.frames[i] := stack[r.below + i] END;
+        ev.complete := FALSE; r.rootDone := FALSE; status := ItemDone(r, unkeyed, noKeys, ev); ASSERT(status = Ready)
+      END;
+      r.level := r.below + r.depth
+    END
+  END
+  RETURN status
+END NextWithStack;
+
+END CBOR.

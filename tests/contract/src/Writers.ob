@@ -1,0 +1,216 @@
+MODULE Writers;
+(* The calls of module CBOR that write one item each, the order of keys, and the arrays that belong to a keyed reader. The expected
+   bytes come from RFC 8949: its appendix A, or the rule for heads. None comes from the library. *)
+IMPORT CBOR, Bytes, U := Bits.U64, C := IO.Console;
+
+CONST
+  ByBytes = 2; ByText = 3; ByRaw = 6; ByBignum = 7;            (* the first two are the major types of what they write *)
+  Room = 80;
+
+TYPE Block = ARRAY Room OF BYTE;
+
+VAR failures: INTEGER;
+
+PROCEDURE Check(ok: BOOLEAN; what: STRING);
+VAR ignored: INTEGER;
+BEGIN IF ~ok THEN INC(failures); ignored := C.PrintLine("FAIL " + what) END
+END Check;
+
+PROCEDURE Nibble(c: CHAR): INTEGER;
+VAR n: INTEGER;
+BEGIN IF c <= "9" THEN n := ORD(c) - ORD("0") ELSE n := ORD(c) - ORD("a") + 10 END
+RETURN n
+END Nibble;
+
+(* Put the bytes at `at`. Gives how many. *)
+PROCEDURE Put(hex: STRING; VAR dst: ARRAY OF BYTE; at: INTEGER): INTEGER;
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(hex) DIV 2 - 1 DO dst[at + i] := 16 * Nibble(hex[2 * i]) + Nibble(hex[2 * i + 1]) END
+RETURN LEN(hex) DIV 2
+END Put;
+
+PROCEDURE Holds(b: ARRAY OF BYTE; from, count: INTEGER; hex: STRING): BOOLEAN;
+VAR want: Block; i: INTEGER; same: BOOLEAN;
+BEGIN same := Put(hex, want, 0) = count; i := 0; WHILE same & (i < count) DO same := b[from + i] = want[i]; INC(i) END
+RETURN same
+END Holds;
+
+PROCEDURE Letters(VAR b: ARRAY OF BYTE);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(b) - 1 DO b[i] := ORD("a") + i MOD 26 END
+END Letters;
+
+(* Each call once, and what must be in the array then. *)
+PROCEDURE Items;
+VAR b: Block; used, status: INTEGER; bit: BOOLEAN; bits: UINT64; ev: CBOR.Event;
+
+  PROCEDURE Wrote(hex, what: STRING);
+  BEGIN Check((status = CBOR.Ok) & Holds(b, 0, used, hex), what); used := 0
+  END Wrote;
+
+  PROCEDURE Double(hex: STRING; want: STRING);
+  VAR part: Block; i, w: INTEGER;
+  BEGIN
+    w := 0; FOR i := 0 TO Put(hex, part, 0) - 1 DO w := LSL(w, 8) + part[i] END;
+    status := CBOR.WriteDoubleBits(b, used, U.FromWord(w)); Wrote(want, "WriteDoubleBits " + hex)
+  END Double;
+
+  PROCEDURE Refuses(what: STRING);
+  BEGIN Check((status = CBOR.InvalidValue) & (used = 0), what + " is refused")
+  END Refuses;
+
+BEGIN
+  used := 0;
+  status := CBOR.WriteInt(b, used, -1); Wrote("20", "-1"); status := CBOR.WriteInt(b, used, -1000); Wrote("3903e7", "-1000");
+  status := CBOR.WriteNegative(b, used, U.Max); Wrote("3bffffffffffffffff", "-2^64");
+  status := CBOR.WriteBool(b, used, TRUE); Wrote("f5", "true"); status := CBOR.WriteBool(b, used, FALSE); Wrote("f4", "false");
+  status := CBOR.WriteNull(b, used); Wrote("f6", "null"); status := CBOR.WriteUndefined(b, used); Wrote("f7", "undefined");
+  status := CBOR.WriteSimple(b, used, 16); Wrote("f0", "simple(16)"); status := CBOR.WriteSimple(b, used, 255); Wrote("f8ff", "simple(255)");
+  status := CBOR.WriteSimple(b, used, 24); Refuses("simple(24)"); status := CBOR.WriteSimple(b, used, 256); Refuses("simple(256)");
+  status := CBOR.WriteHead(b, used, CBOR.Map, U.FromWord(3)); Wrote("a3", "the head of a map"); status := CBOR.WriteHead(b, used, CBOR.Tagged, U.FromWord(1)); Wrote("c1", "the head of a tag");
+  status := CBOR.WriteHead(b, used, CBOR.String, U.FromWord(24)); Wrote("7818", "the head of a text"); status := CBOR.WriteHead(b, used, CBOR.Negative, U.FromWord(0)); Wrote("20", "the head of -1");
+  status := CBOR.WriteHead(b, used, CBOR.ByteString, U.FromWord(0)); Wrote("40", "the head of no bytes"); status := CBOR.WriteHead(b, used, CBOR.Array, U.FromWord(0)); Wrote("80", "the head of an array");
+  status := CBOR.WriteHead(b, used, CBOR.Float, U.FromWord(0)); Refuses("the head of a float");
+  status := CBOR.WriteTag(b, used, U.FromWord(32)); Wrote("d820", "tag 32"); status := CBOR.WriteArray(b, used, 25); Wrote("9819", "an array of 25");
+  status := CBOR.WriteMap(b, used, 0); Wrote("a0", "an empty map"); status := CBOR.WriteMap(b, used, -1); Refuses("a map of -1");
+  status := CBOR.WriteIndefinite(b, used, CBOR.String); Wrote("7f", "a text in pieces"); status := CBOR.WriteBreak(b, used); Wrote("ff", "a break");
+  status := CBOR.WriteIndefinite(b, used, CBOR.Tagged); Refuses("a tag without an end");
+  status := CBOR.WriteFloatBits(b, used, 4, U.FromWord(47C35000H)); Wrote("fa47c35000", "100000.0 in 4 bytes");
+  Double("3ff8000000000000", "f93e00"); Double("40f86a0000000000", "fa47c35000"); Double("3ff199999999999a", "fb3ff199999999999a"); Double("8000000000000000", "f98000");
+  Double("3e70000000000000", "f90001"); Double("7ff8000000000000", "f97e00"); Double("7ff8000000000001", "fb7ff8000000000001"); Double("fff0000000000000", "f9fc00");
+  ev.kind := CBOR.Float; ev.width := 2; ev.arg := U.FromWord(1);
+  Check(CBOR.AsDoubleBits(ev, bits) & (bits = U.FromWord(3E70000000000000H)), "2^-24 as 64 bits"); Check(~CBOR.AsBool(ev, bit), "a float is no boolean");
+  ev.kind := CBOR.Boolean; ev.arg := U.FromWord(21); Check(CBOR.AsBool(ev, bit) & bit & ~CBOR.AsDoubleBits(ev, bits), "true");
+  ev.arg := U.FromWord(20); Check(CBOR.AsBool(ev, bit) & ~bit, "false as a value")
+END Items;
+
+(* One unsigned integer without a reader. *)
+PROCEDURE Unsigned;
+
+  PROCEDURE Gives(hex: STRING; status: INTEGER; want: UINT64; left: INTEGER);
+  VAR b: Block; rest: Bytes.Range; value: UINT64;
+  BEGIN
+    rest.start := 0; rest.count := Put(hex, b, 0); value := U.FromWord(77);
+    Check((CBOR.ReadUInt64(b, rest, value) = status) & (value = want) & (rest.count = left) & (rest.start + left = LEN(hex) DIV 2), "ReadUInt64 " + hex)
+  END Gives;
+
+BEGIN
+  Gives("1700", CBOR.Ready, U.FromWord(23), 1); Gives("1818", CBOR.Ready, U.FromWord(24), 0); Gives("190100", CBOR.Ready, U.FromWord(256), 0);
+  Gives("1a00010000", CBOR.Ready, U.FromWord(65536), 0); Gives("1bffffffffffffffff", CBOR.Ready, U.Max, 0);
+  Gives("", CBOR.NeedMore, U.FromWord(77), 0); Gives("1901", CBOR.NeedMore, U.FromWord(77), 2); Gives("1817", CBOR.NotMinimal, U.FromWord(77), 2);
+  Gives("20", CBOR.WrongType, U.FromWord(77), 1); Gives("1c", CBOR.Malformed, U.FromWord(77), 1); Gives("1f", CBOR.Malformed, U.FromWord(77), 1)
+END Unsigned;
+
+(* A bignum from another array, and from the same one at several places. *)
+PROCEDURE Bignum(magnitude: STRING; negative: BOOLEAN; want: STRING);
+VAR src, b: Block; used, at: INTEGER; part: Bytes.Range;
+BEGIN
+  part.start := 0; part.count := Put(magnitude, src, 0); used := 0;
+  Check((CBOR.WriteBignum(b, used, negative, src, part) = CBOR.Ok) & Holds(b, 0, used, want), "WriteBignum " + magnitude);
+  FOR at := 0 TO 20 DO
+    part.start := at; part.count := Put(magnitude, b, at); used := 4;
+    Check((CBOR.WriteBignumWithin(b, used, negative, part) = CBOR.Ok) & Holds(b, 4, used - 4, want), "WriteBignumWithin " + magnitude)
+  END
+END Bignum;
+
+(* A source in the array that is written to. What must come out is made from a copy of the array and the rule for heads. *)
+PROCEDURE Within(call, used, start, count: INTEGER);
+VAR b, before, want: Block; part: Bytes.Range; status, i, n, end: INTEGER; right: BOOLEAN;
+BEGIN
+  Letters(b); before := b; want := b; n := used; end := used; part.start := start; part.count := count;
+  IF call # ByRaw THEN
+    IF count < 24 THEN want[n] := 32 * call + count; INC(n) ELSE want[n] := 32 * call + 24; want[n + 1] := count; INC(n, 2) END
+  END;
+  FOR i := 0 TO count - 1 DO want[n + i] := before[start + i] END; INC(n, count);
+  IF call = ByBytes THEN status := CBOR.WriteBytesWithin(b, end, part) ELSIF call = ByText THEN status := CBOR.WriteTextWithin(b, end, part)
+  ELSE status := CBOR.WriteRawWithin(b, end, part) END;
+  right := (status = CBOR.Ok) & (end = n); FOR i := 0 TO Room - 1 DO right := right & (b[i] = want[i]) END;
+  Check(right, "a source in the same array")
+END Within;
+
+PROCEDURE Refused(call, used, start, count, expected: INTEGER; bad: BOOLEAN);
+VAR b, before: ARRAY 16 OF BYTE; part: Bytes.Range; status, end, i: INTEGER; same: BOOLEAN;
+BEGIN
+  Letters(b); IF bad THEN b[start] := 255 END; before := b; end := used; part.start := start; part.count := count;
+  IF call = ByBytes THEN status := CBOR.WriteBytesWithin(b, end, part) ELSIF call = ByText THEN status := CBOR.WriteTextWithin(b, end, part)
+  ELSIF call = ByRaw THEN status := CBOR.WriteRawWithin(b, end, part) ELSE status := CBOR.WriteBignumWithin(b, end, FALSE, part) END;
+  same := (status = expected) & (end = used); FOR i := 0 TO 15 DO same := same & (b[i] = before[i]) END;
+  Check(same, "a refusal changes nothing")
+END Refused;
+
+PROCEDURE SameArray;
+VAR start, used: INTEGER;
+BEGIN
+  FOR used := 0 TO 12 BY 3 DO FOR start := 0 TO 25 DO
+    Within(ByBytes, used, start, 0); Within(ByBytes, used, start, 5); Within(ByBytes, used, start, 30);
+    Within(ByText, used, start, 5); Within(ByText, used, start, 30); Within(ByRaw, used, start, 5); Within(ByRaw, used, start, 30)
+  END END;
+  Refused(ByBytes, 10, 0, 6, CBOR.NoSpace, FALSE); Refused(ByText, 10, 9, 6, CBOR.NoSpace, FALSE); Refused(ByRaw, 10, 0, 7, CBOR.NoSpace, FALSE);
+  Refused(ByBignum, 0, 0, 16, CBOR.NoSpace, FALSE); Refused(ByText, 0, 2, 4, CBOR.InvalidUTF8, TRUE);
+  Refused(ByBytes, 0, 12, 5, CBOR.InvalidRange, FALSE); Refused(ByBytes, 17, 0, 1, CBOR.InvalidRange, FALSE)
+END SameArray;
+
+(* The order of the keys of a map while it is written: the integer `number`, or the text "t" for -1. *)
+PROCEDURE Order;
+VAR k: CBOR.KeyOrder; b, text: Block; used, before: INTEGER;
+
+  PROCEDURE Key(number: INTEGER): INTEGER;
+  VAR status: INTEGER; part: Bytes.Range;
+  BEGIN
+    CBOR.BeginKey(k, used); part.start := 0; part.count := 1; text[0] := ORD("t");
+    IF number < 0 THEN status := CBOR.WriteText(b, used, text, part) ELSE status := CBOR.WriteInt(b, used, number) END; ASSERT(status = CBOR.Ok)
+  RETURN CBOR.EndKey(k, b, used)
+  END Key;
+
+BEGIN
+  used := 0; CBOR.BeginKeys(k, FALSE);
+  Check((Key(1) = CBOR.Ok) & (Key(2) = CBOR.Ok) & (Key(1000) = CBOR.Ok) & (Key(-1) = CBOR.Ok) & Holds(b, 0, used, "01021903e86174"), "keys in the order of their bytes");
+  before := used; Check((Key(3) = CBOR.OutOfOrder) & (used = before), "a key before the last one is taken away again");
+  Check((Key(-1) = CBOR.Duplicate) & (used = before), "and so is one that is there twice");
+  Check(CBOR.EndKey(k, b, used) = CBOR.InvalidState, "EndKey needs BeginKey");
+  used := 0; CBOR.BeginKeys(k, TRUE); Check((Key(-1) = CBOR.Ok) & (Key(1000) = CBOR.Ok) & (Key(2) = CBOR.OutOfOrder), "the shorter ones first")
+END Order;
+
+(* The array for the keys: four maps in each other with two keys of the greatest length each need all of it. *)
+PROCEDURE Scratch;
+CONST Longest = 1024; Levels = 4;
+VAR r, other: CBOR.Reader; check, second: CBOR.KeyCheck; limits: CBOR.Limits; ev: CBOR.Event; live, part: Bytes.Range;
+    keys: ARRAY (Levels + 1) * Longest OF BYTE; short: ARRAY (Levels + 1) * Longest - 1 OF BYTE; data: ARRAY 9000 OF BYTE; first, next: ARRAY Longest OF BYTE;
+    used, level, status, at: INTEGER;
+
+  PROCEDURE All(): INTEGER;
+  VAR status: INTEGER;
+  BEGIN
+    ASSERT(CBOR.ResetKeyed(r, check, keys, limits)); live.start := 0; live.count := used;
+    REPEAT status := CBOR.NextKeyed(r, check, keys, data, live, TRUE, ev) UNTIL status # CBOR.Ready
+  RETURN status
+  END All;
+
+BEGIN
+  CBOR.Canonical(limits); limits.depth := Levels; limits.keys := Longest;
+  Check(CBOR.KeyScratch(limits) = LEN(keys), "KeyScratch"); Check(~CBOR.Reset(r, limits) & ~CBOR.ResetKeyed(r, check, short, limits), "a short array for the keys is refused");
+  Letters(first); next := first; part.start := 0; part.count := Longest - 3; next[Longest - 4] := ORD("~"); used := 0; at := 0;
+  FOR level := 1 TO Levels DO
+    status := CBOR.WriteMap(data, used, 2) + CBOR.WriteText(data, used, first, part) + CBOR.WriteInt(data, used, 0);
+    at := used; status := status + CBOR.WriteText(data, used, next, part); ASSERT(status = 0)
+  END;
+  status := CBOR.WriteInt(data, used, 0); ASSERT(status = CBOR.Ok);
+  Check((All() = CBOR.End) & (CBOR.Offset(r) = used), "the longest keys fit");
+  data[at + Longest - 1] := 0; Check((All() = CBOR.OutOfOrder) & (CBOR.ErrorAt(r) = at), "and the last of them is compared");
+  ASSERT(CBOR.ResetKeyed(r, check, keys, limits) & CBOR.ResetKeyed(other, second, keys, limits)); live.start := 0; live.count := used;
+  Check(CBOR.Next(r, data, live, TRUE, ev) = CBOR.InvalidState, "Next refuses a keyed reader");
+  Check(CBOR.NextKeyed(r, second, keys, data, live, TRUE, ev) = CBOR.InvalidState, "NextKeyed refuses the KeyCheck of another reader");
+  Check((CBOR.NextKeyed(r, check, short, data, live, TRUE, ev) = CBOR.InvalidState) & (live.start = 0), "and an array of another length");
+  Check(CBOR.NextKeyed(r, check, keys, data, live, TRUE, ev) = CBOR.Ready, "and goes on with the right ones")
+END Scratch;
+
+(* How many checks failed. *)
+PROCEDURE Run*(): INTEGER;
+BEGIN
+  failures := 0; Items; Unsigned; SameArray; Order; Scratch;
+  Bignum("010000000000000000", FALSE, "c249010000000000000000"); Bignum("010000000000000000", TRUE, "c349010000000000000000");
+  Bignum("ffffffffffffffff", FALSE, "1bffffffffffffffff"); Bignum("ffffffffffffffff", TRUE, "3bffffffffffffffff");
+  Bignum("000005", FALSE, "05"); Bignum("00010000000000000000", FALSE, "c249010000000000000000"); Bignum("", FALSE, "00")
+RETURN failures
+END Run;
+END Writers.

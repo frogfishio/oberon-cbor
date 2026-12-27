@@ -1,0 +1,44 @@
+schema = 2
+
+[resolution]
+workspace = "prefer-compatible"
+
+[[members]]
+path = "."
+adapter = "native"
+role = "publishable"
+
+[[members]]
+path = "examples"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/core"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/contract"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/document"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/trace"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "benchmarks/oberon"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "benchmarks/summary"
+adapter = "native"
+role = "tooling"

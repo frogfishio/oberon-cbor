@@ -1,0 +1,568 @@
+MODULE CBOR.Document;
+(* Reading. The first pass counts, so that nothing is ever sized after a number
+   in the input. The second builds the index and is the one that reports what
+   is wrong. Both use the same reader on the same bytes. *)
+IMPORT C := CBOR, Bytes, U := Bits.U64;
+
+TYPE
+  (* The deterministic form of the first bytes of an item, and what follows. *)
+  Head = RECORD
+    first: INTEGER;            (* The first byte. *)
+    arg: INTEGER;              (* The number after it or in it: 64 bits without a sign. *)
+    start, count: INTEGER;     (* The bytes of a string, *)
+    joined: BOOLEAN;           (* in the index if it came in pieces. *)
+    parts: INTEGER             (* How many items are in it, keys and values each for one. *)
+  END;
+
+  (* Where a walk through an item is. It begins with only item set. *)
+  Walk = RECORD
+    item, zeros: INTEGER;                 (* As for HeadOf. *)
+    holder, first, at, parts, depth: INTEGER    (* item is part at of so many, and the first is there in the index. *)
+  END;
+
+  (* What the small procedures need of a job. They are called for each item, and a
+     record with BYTES in it would cost each call a check by the runtime. *)
+  Layout = RECORD
+    width, base: INTEGER;                 (* As in a Value. *)
+    texts: INTEGER;                       (* Where the room for deterministic bytes begins, after the places. *)
+    folded: BOOLEAN                       (* Keys in the order for looking up, not in that for writing. *)
+  END;
+
+  Job = RECORD
+    source: BYTES; origin: INTEGER;       (* The value begins there, *)
+    alone: BOOLEAN;                       (* and nothing may follow it. *)
+    limits: Limits; strict: BOOLEAN;
+    known: BOOLEAN;                       (* The input is deterministic for certain. *)
+    writing: BOOLEAN;                     (* The result is out, not index. *)
+    joining: BOOLEAN; join: Join;         (* No reading: see Join.ob. The result is out and index, *)
+    places: BYTES;                        (* from source and these. *)
+    window: INTEGER;                      (* So many bytes are in the array. *)
+    step: INTEGER;
+    done, deeper, longer: BOOLEAN;        (* More depth or a longer window is needed. *)
+    items, holders, joined: INTEGER;      (* Counted by the first pass. *)
+    map: Layout;
+    ended, reason: INTEGER;               (* How the first pass ended. *)
+    size: INTEGER;                        (* Of the value in the input. *)
+    odd: BOOLEAN;                         (* It has a -0.0, or a NaN with a sign. *)
+    mixed: BOOLEAN;                       (* The keys of some map did not come in the order for looking up. *)
+    root, current, pending, word, text, holder: INTEGER;
+    index, out: BYTES;
+    failed: INTEGER;                      (* Where, or -1. *)
+    holding: INTEGER;                     (* The holder that is named with the error, or -1. *)
+    twice, second, first: INTEGER         (* The map with a key twice, which entry has it, and where it was before. *)
+  END;
+
+(* ---- Places: numbers of width bytes, with a sign, the lowest byte first ---- *)
+
+PROCEDURE GetPlace(a: ARRAY OF BYTE; at, width: INTEGER): INTEGER;
+VAR i, x: INTEGER;
+BEGIN
+  (* With shifts and a constant count this is several times faster than with *. *)
+  x := 0;
+  IF width = 4 THEN FOR i := 3 TO 0 BY -1 DO x := LSL(x, 8) + a[at + i] END; IF x >= 80000000H THEN DEC(x, 100000000H) END   (* LIMITS.md#fixed-by-the-standard *)
+  ELSE FOR i := 7 TO 0 BY -1 DO x := LSL(x, 8) + a[at + i] END END
+RETURN x
+END GetPlace;
+
+PROCEDURE PutPlace(VAR a: ARRAY OF BYTE; at, width, x: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO width - 1 DO a[at + i] := x MOD 256; x := x DIV 256 END
+END PutPlace;
+
+PROCEDURE Field(m: Layout; index: ARRAY OF BYTE; holder, field: INTEGER): INTEGER;
+RETURN GetPlace(index, m.base + (holder * HolderSize + field) * m.width, m.width)
+END Field;
+
+PROCEDURE SetField(m: Layout; VAR index: ARRAY OF BYTE; holder, field, x: INTEGER);
+BEGIN PutPlace(index, m.base + (holder * HolderSize + field) * m.width, m.width, x)
+END SetField;
+
+PROCEDURE Child(m: Layout; index: ARRAY OF BYTE; holder, part: INTEGER): INTEGER;
+RETURN GetPlace(index, m.base + (Field(m, index, holder, ChildrenAt) + part) * m.width, m.width)
+END Child;
+
+(* ---- Heads ---- *)
+
+PROCEDURE Below(a, b: INTEGER): BOOLEAN;     (* without signs *)
+RETURN (a < b) # ((a < 0) # (b < 0))
+END Below;
+
+PROCEDURE SetHead(VAR h: Head; major, arg: INTEGER);
+VAR more: INTEGER;
+BEGIN
+  IF Below(arg, 24) THEN more := arg ELSIF Below(arg, 256) THEN more := 24 ELSIF Below(arg, 65536) THEN more := 25   (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF Below(arg, 100000000H) THEN more := 26 ELSE more := 27 END;   (* LIMITS.md#fixed-by-the-standard *)
+  h.first := major * 32 + more; h.arg := arg
+END SetHead;
+
+PROCEDURE BigEndian(data: ARRAY OF BYTE; at, count: INTEGER): INTEGER;
+VAR i, x: INTEGER;
+BEGIN x := 0; FOR i := 0 TO count - 1 DO x := LSL(x, 8) + data[at + i] END
+RETURN x
+END BigEndian;
+
+(* RFC 8949, 5.6.1: as keys, 0.0 and -0.0 are equal, and so are two NaNs with
+   equal significands. *)
+PROCEDURE Fold(bits: INTEGER): INTEGER;
+CONST Infinity = 7FF0000000000000H;   (* LIMITS.md#fixed-by-the-standard *)
+VAR plain: INTEGER;
+BEGIN
+  plain := ORD(BITS(bits) - {63}); IF (plain # 0) & (plain <= Infinity) THEN plain := bits END
+RETURN plain
+END Fold;
+
+PROCEDURE SetFloat(VAR h: Head; bits: INTEGER);
+VAR block: ARRAY 9 OF BYTE; used: INTEGER;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  used := 0; ASSERT(C.WriteDoubleBits(block, used, U.FromWord(bits)) = C.Ok);
+  h.first := block[0]; h.arg := BigEndian(block, 1, used - 1)
+END SetFloat;
+
+(* The head at at, of an item that is no array and no map and is not in pieces. *)
+PROCEDURE PlainHead(data: ARRAY OF BYTE; at: INTEGER; folded: BOOLEAN; VAR h: Head);
+VAR first, major, more, width: INTEGER; ev: C.Event; bits: UINT64;
+BEGIN
+  first := data[at]; major := first DIV 32; more := first MOD 32;
+  IF (more < 24) OR (more = 31) THEN width := 0 ELSE width := LSL(1, more - 24) END;
+  h.start := at + 1 + width; h.count := 0; h.joined := FALSE; h.parts := 0;
+  IF width = 0 THEN h.arg := more ELSE h.arg := BigEndian(data, at + 1, width) END;
+  IF major < 7 THEN SetHead(h, major, h.arg); IF (major = 2) OR (major = 3) THEN h.count := h.arg END   (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF width < 2 THEN h.first := first   (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF width = 2 THEN                     (* no form is shorter *)
+    h.first := first; more := h.arg MOD 32768; IF folded & ((more = 0) OR (more > 7C00H)) THEN h.arg := more END   (* LIMITS.md#fixed-by-the-standard *)
+  ELSE
+    ev.kind := C.Float; ev.width := width; ev.arg := U.FromWord(h.arg); ASSERT(C.AsDoubleBits(ev, bits));
+    IF folded THEN SetFloat(h, Fold(U.ToWord(bits))) ELSE SetFloat(h, U.ToWord(bits)) END
+  END
+END PlainHead;
+
+(* RFC 8949, 3.4.3, gives a bignum that fits in 64 bits no meaning of its own,
+   and prefers the integer. This module takes it for that integer everywhere: as
+   a kind, as a key, when it writes, and when it refuses what is not
+   deterministic. This is the one place that decides it. size is without zeros
+   in front. *)
+PROCEDURE IsSmall(size: INTEGER): BOOLEAN;
+RETURN size <= 8   (* LIMITS.md#fixed-by-the-standard *)
+END IsSmall;
+
+PROCEDURE Shorten(VAR h: Head; zeros: INTEGER);
+BEGIN INC(h.start, zeros); DEC(h.count, zeros); SetHead(h, h.first DIV 32, h.count)
+END Shorten;
+
+(* The head of an item. zeros is for the string of a bignum: how many it has in
+   front. *)
+PROCEDURE HeadOf(m: Layout; data, index: ARRAY OF BYTE; item, zeros: INTEGER; VAR h: Head);
+VAR holder, start, count, major: INTEGER; content: Head;
+BEGIN
+  IF item >= 0 THEN PlainHead(data, item, m.folded, h)
+  ELSE
+    holder := -1 - item; start := Field(m, index, holder, StartAt); count := Field(m, index, holder, CountAt); major := data[start] DIV 32;
+    PlainHead(data, start, FALSE, h);
+    IF major = 6 THEN
+      h.parts := 1;
+      IF count > 0 THEN                    (* a bignum with count - 1 zeros *)
+        HeadOf(m, data, index, Child(m, index, holder, 0), count - 1, content);
+        IF IsSmall(content.count) THEN
+          IF content.joined THEN count := BigEndian(index, content.start, content.count) ELSE count := BigEndian(data, content.start, content.count) END;
+          SetHead(h, h.arg - 2, count); h.parts := 0
+        END
+      END
+    ELSE
+      SetHead(h, major, count);
+      IF major = 5 THEN h.parts := 2 * count ELSIF major = 4 THEN h.parts := count
+      ELSE h.count := count; h.start := Field(m, index, holder, ChildrenAt); h.joined := TRUE END
+    END
+  END;
+  IF zeros > 0 THEN Shorten(h, zeros) END
+END HeadOf;
+
+(* ---- Going through an item in the deterministic order ---- *)
+
+PROCEDURE MajorOf(m: Layout; data, index: ARRAY OF BYTE; holder: INTEGER): INTEGER;
+RETURN data[Field(m, index, holder, StartAt)] DIV 32
+END MajorOf;
+
+PROCEDURE Enclose(m: Layout; index: ARRAY OF BYTE; holder: INTEGER; VAR w: Walk);
+BEGIN w.holder := holder; w.first := m.base + Field(m, index, holder, ChildrenAt) * m.width
+END Enclose;
+
+(* From w.item, with the head h, to its first part, or to what follows it.
+   w.depth is 0 when the item where the walk began has ended. *)
+PROCEDURE Go(m: Layout; data, index: ARRAY OF BYTE; h: Head; VAR w: Walk);
+VAR place, major: INTEGER;
+BEGIN
+  w.zeros := 0;
+  IF h.parts > 0 THEN
+    Enclose(m, index, -1 - w.item, w); w.at := 0; w.parts := h.parts; INC(w.depth);
+    IF h.first DIV 32 = 6 THEN place := Field(m, index, w.holder, CountAt); IF place > 0 THEN w.zeros := place - 1 END END
+  ELSE
+    INC(w.at);
+    WHILE (w.depth > 0) & (w.at = w.parts) DO
+      DEC(w.depth);
+      IF w.depth > 0 THEN
+        place := Field(m, index, w.holder, PlaceAt); Enclose(m, index, Field(m, index, w.holder, HolderAt), w);
+        major := MajorOf(m, data, index, w.holder); w.parts := 1; w.at := 1;
+        IF major # 6 THEN
+          w.parts := Field(m, index, w.holder, CountAt);
+          IF major = 5 THEN w.parts := 2 * w.parts; w.at := place DIV 2 * 2 + 2 - place MOD 2 ELSE w.at := place DIV 2 + 1 END
+        END
+      END
+    END
+  END;
+  IF w.depth > 0 THEN w.item := GetPlace(index, w.first + w.at * m.width, m.width) END
+END Go;
+
+(* Append the deterministic bytes of an item to text, but no more than most. *)
+PROCEDURE Encode(m: Layout; data, index: ARRAY OF BYTE; item: INTEGER; VAR text: ARRAY OF BYTE; VAR used: INTEGER; most: INTEGER);
+VAR h: Head; w: Walk; size, i, count: INTEGER;
+BEGIN
+  w.item := item;
+  REPEAT
+    HeadOf(m, data, index, w.item, w.zeros, h);
+    size := 0; IF h.first MOD 32 >= 24 THEN size := LSL(1, h.first MOD 32 - 24) END;   (* LIMITS.md#fixed-by-the-standard *)
+    text[used] := h.first; FOR i := size TO 1 BY -1 DO text[used + i] := h.arg MOD 256; h.arg := ASR(h.arg, 8) END;
+    INC(used, size + 1); DEC(most, size + 1);
+    IF (h.count > 0) & (most > 0) THEN
+      count := h.count; IF count > most THEN count := most END;
+      IF h.joined THEN ASSERT(Bytes.Copy(index, h.start, count, text, used)) ELSE ASSERT(Bytes.Copy(data, h.start, count, text, used)) END;
+      INC(used, count); DEC(most, count)
+    END;
+    Go(m, data, index, h, w)
+  UNTIL (w.depth = 0) OR (most <= 0)
+END Encode;
+
+(* ---- Building ---- *)
+
+PROCEDURE StartOf(m: Layout; index: ARRAY OF BYTE; item: INTEGER): INTEGER;
+VAR at: INTEGER;
+BEGIN at := item; IF item < 0 THEN at := Field(m, index, -1 - item, StartAt) END
+RETURN at
+END StartOf;
+
+PROCEDURE Fail(VAR job: Job; reason, offset: INTEGER);
+BEGIN job.failed := offset; job.reason := reason
+END Fail;
+
+(* How many bytes an item has in the input. *)
+PROCEDURE SizeOf(m: Layout; data, index: ARRAY OF BYTE; item: INTEGER): INTEGER;
+VAR n: INTEGER; h: Head;
+BEGIN
+  IF item < 0 THEN n := Field(m, index, -1 - item, EndAt) - Field(m, index, -1 - item, StartAt)
+  ELSE PlainHead(data, item, FALSE, h); n := h.start + h.count - item END
+RETURN n
+END SizeOf;
+
+(* The deterministic bytes of each key of a map, one after the other in the texts
+   of places, and where each begins in the row starts. The keys stand in every
+   second place from base on.
+   The longest is cut where it cannot matter: a comparison ends within the
+   shorter key, and no deterministic form is twice as long as the input was. So
+   a map costs no more than all its keys but the longest, and keys that are maps
+   with such keys again stay cheap: all of it grows as the input times a
+   logarithm. *)
+PROCEDURE WriteKeys(m: Layout; data, index: ARRAY OF BYTE; VAR places: ARRAY OF BYTE; base, count, starts: INTEGER);
+VAR i, w, size, longest, second, used: INTEGER;
+BEGIN
+  w := m.width; longest := 0; second := 0; used := m.texts;
+  FOR i := 0 TO count - 1 DO
+    size := SizeOf(m, data, index, GetPlace(places, (base + 2 * i) * w, w));
+    IF size > longest THEN second := longest; longest := size ELSIF size > second THEN second := size END
+  END;
+  FOR i := 0 TO count - 1 DO
+    PutPlace(places, (starts + i) * w, w, used - m.texts);
+    Encode(m, data, index, GetPlace(places, (base + 2 * i) * w, w), places, used, 2 * second + 1)
+  END;
+  PutPlace(places, (starts + count) * w, w, used - m.texts)
+END WriteKeys;
+
+(* Below, at or above 0, as key x is to key y. *)
+PROCEDURE Compare(m: Layout; places: ARRAY OF BYTE; starts, x, y: INTEGER): INTEGER;
+VAR a, b: Bytes.Range; w, order: INTEGER;
+BEGIN
+  w := m.width;
+  a.start := GetPlace(places, (starts + x) * w, w); a.count := GetPlace(places, (starts + x + 1) * w, w) - a.start; INC(a.start, m.texts);
+  b.start := GetPlace(places, (starts + y) * w, w); b.count := GetPlace(places, (starts + y + 1) * w, w) - b.start; INC(b.start, m.texts);
+  ASSERT(Bytes.CompareRange(places, a, places, b, order))
+RETURN order
+END Compare;
+
+(* Sort the numbers of count keys. Equal ones keep their order. Two rows of
+   places from pending on are used for it. The result is where the sorted
+   row begins. *)
+PROCEDURE Sorted(m: Layout; VAR places: ARRAY OF BYTE; pending, starts, count: INTEGER): INTEGER;
+VAR from, to, size, i, k, left, middle, right, end, w, row, x, y: INTEGER;
+BEGIN
+  w := m.width; from := pending; to := from + count; size := 1;
+  FOR i := 0 TO count - 1 DO PutPlace(places, (from + i) * w, w, i) END;
+  WHILE size < count DO
+    k := 0;
+    WHILE k < count DO
+      left := k; middle := k + size; IF middle > count THEN middle := count END;
+      right := middle; end := middle + size; IF end > count THEN end := count END;
+      x := GetPlace(places, (from + left) * w, w); IF right < end THEN y := GetPlace(places, (from + right) * w, w) END;
+      WHILE k < end DO
+        IF (right = end) OR (left < middle) & (Compare(m, places, starts, x, y) <= 0) THEN
+          PutPlace(places, (to + k) * w, w, x); INC(left); IF left < middle THEN x := GetPlace(places, (from + left) * w, w) END
+        ELSE PutPlace(places, (to + k) * w, w, y); INC(right); IF right < end THEN y := GetPlace(places, (from + right) * w, w) END END;
+        INC(k)
+      END
+    END;
+    row := from; from := to; to := row; size := 2 * size
+  END
+RETURN from
+END Sorted;
+
+(* Where a holder is in the one around it, now that this is known. *)
+PROCEDURE Settle(m: Layout; VAR index: ARRAY OF BYTE; item, place: INTEGER);
+BEGIN IF item < 0 THEN SetField(m, index, -1 - item, PlaceAt, place) END
+END Settle;
+
+(* The keys of a map in the input, from base on in places: each after the one
+   before it. *)
+PROCEDURE CheckOrder(VAR job: Job; data, index, places: ARRAY OF BYTE; holder, base, count: INTEGER);
+VAR i, w, order: INTEGER; key, before: Bytes.Range;
+
+  PROCEDURE Find(i: INTEGER; VAR part: Bytes.Range);
+  BEGIN
+    part.start := StartOf(job.map, index, GetPlace(places, (base + 2 * i) * w, w));
+    part.count := StartOf(job.map, index, GetPlace(places, (base + 2 * i + 1) * w, w)) - part.start
+  END Find;
+
+BEGIN
+  w := job.map.width; i := 1; Find(0, before);
+  WHILE (i < count) & (job.failed < 0) DO
+    Find(i, key); ASSERT(Bytes.CompareRange(data, before, data, key, order));
+    IF order > 0 THEN Fail(job, C.OutOfOrder, key.start); job.holding := holder END;
+    before := key; INC(i)
+  END
+END CheckOrder;
+
+(* The map at the end of places is complete. Its entries go to the index in the
+   order of their keys, and after them where each of the input went. plain: only
+   to say where an error is. *)
+PROCEDURE CloseMap(VAR job: Job; data: ARRAY OF BYTE; VAR index, places: ARRAY OF BYTE; holder, base, count: INTEGER; plain: BOOLEAN);
+VAR i, k, w, key, value, row, table, first, starts: INTEGER; ascending: BOOLEAN;
+BEGIN
+  w := job.map.width; ascending := TRUE; i := 1; row := 0; starts := job.pending + 2 * count;
+  IF job.strict & ~plain & (count > 1) THEN CheckOrder(job, data, index, places, holder, base, count) END;
+  IF ~plain & (count > 1) THEN
+    WriteKeys(job.map, data, index, places, base, count, starts);
+    WHILE ascending & (i < count) DO ascending := Compare(job.map, places, starts, i - 1, i) < 0; INC(i) END
+  END;
+  IF ~ascending THEN
+    job.mixed := TRUE; row := Sorted(job.map, places, job.pending, starts, count); job.second := count;
+    FOR i := 1 TO count - 1 DO
+      k := GetPlace(places, (row + i) * w, w); first := GetPlace(places, (row + i - 1) * w, w);
+      IF (k < job.second) & (k > first) & (Compare(job.map, places, starts, first, k) = 0) THEN job.second := k; job.first := first END
+    END;
+    IF (job.second = count) OR (job.failed >= 0) THEN job.second := -1
+    ELSE
+      Fail(job, C.Duplicate, StartOf(job.map, index, GetPlace(places, (base + 2 * job.second) * w, w)));
+      job.first := StartOf(job.map, index, GetPlace(places, (base + 2 * job.first) * w, w)); job.holding := holder; job.twice := holder; ascending := TRUE
+    END
+  END;
+  table := job.map.base + job.word * w;
+  FOR i := 0 TO count - 1 DO
+    IF ascending THEN k := i ELSE k := GetPlace(places, (row + i) * w, w) END;
+    key := GetPlace(places, (base + 2 * k) * w, w); value := GetPlace(places, (base + 2 * k + 1) * w, w);
+    PutPlace(index, table + 2 * i * w, w, key); PutPlace(index, table + (2 * i + 1) * w, w, value);
+    Settle(job.map, index, key, 2 * i + 1); Settle(job.map, index, value, 2 * i);
+    PutPlace(index, table + (2 * count + k) * w, w, i)
+  END;
+  INC(job.word, 3 * count)
+END CloseMap;
+
+(* 0 if the tag is no bignum. Otherwise one more than the zeros it begins with. *)
+PROCEDURE BignumMark(m: Layout; data, index: ARRAY OF BYTE; holder, item: INTEGER): INTEGER;
+VAR tag, content: Head; n: INTEGER;
+BEGIN
+  n := 0; PlainHead(data, Field(m, index, holder, StartAt), FALSE, tag);
+  IF (tag.arg = 2) OR (tag.arg = 3) THEN
+    HeadOf(m, data, index, item, 0, content);
+    IF content.first DIV 32 = 2 THEN
+      IF content.joined THEN WHILE (n < content.count) & (index[content.start + n] = 0) DO INC(n) END
+      ELSE WHILE (n < content.count) & (data[content.start + n] = 0) DO INC(n) END END;
+      INC(n)
+    END
+  END
+RETURN n
+END BignumMark;
+
+(* The innermost open holder ends before the byte end. *)
+PROCEDURE Close(VAR job: Job; data: ARRAY OF BYTE; VAR index, places: ARRAY OF BYTE; end: INTEGER; plain: BOOLEAN);
+VAR holder, major, base, count, i, w, item: INTEGER;
+BEGIN
+  w := job.map.width; holder := job.current; major := MajorOf(job.map, data, index, holder);
+  SetField(job.map, index, holder, EndAt, end); job.current := Field(job.map, index, holder, HolderAt);
+  IF major >= 4 THEN   (* LIMITS.md#fixed-by-the-standard *)
+    base := Field(job.map, index, holder, ChildrenAt); count := job.pending - base; SetField(job.map, index, holder, ChildrenAt, job.word);
+    IF major = 5 THEN
+      IF ODD(count) THEN Settle(job.map, index, GetPlace(places, (job.pending - 1) * w, w), 1) END;    (* only a key: the reading failed in it *)
+      count := count DIV 2; SetField(job.map, index, holder, CountAt, count);
+      CloseMap(job, data, index, places, holder, base, count, plain)
+    ELSE
+      IF major = 4 THEN SetField(job.map, index, holder, CountAt, count) END;
+      FOR i := 0 TO count - 1 DO
+        item := GetPlace(places, (base + i) * w, w); PutPlace(index, job.map.base + (job.word + i) * w, w, item); Settle(job.map, index, item, 2 * i)
+      END;
+      IF (major = 6) & ~plain THEN SetField(job.map, index, holder, CountAt, BignumMark(job.map, data, index, holder, item)) END;
+      INC(job.word, count)
+    END;
+    job.pending := base
+  END
+END Close;
+
+(* What is open when the reading fails is closed as it is, so that Path can say
+   where that was. job.holding is then the innermost holder that is not a part
+   of a key. A map that failed when it was complete is in it already. *)
+PROCEDURE Abandon(VAR job: Job; data: ARRAY OF BYTE; VAR index, places: ARRAY OF BYTE);
+VAR holder, up, place: INTEGER; closed: BOOLEAN;
+BEGIN
+  closed := job.holding >= 0;
+  IF ~closed THEN
+    IF (job.current >= 0) & (MajorOf(job.map, data, index, job.current) < 4) THEN Close(job, data, index, places, 0, TRUE) END;   (* LIMITS.md#fixed-by-the-standard *)
+    job.holding := job.current
+  END;
+  holder := job.holding;
+  WHILE holder >= 0 DO
+    up := Field(job.map, index, holder, HolderAt);
+    IF closed THEN place := job.pending - 1; closed := FALSE ELSE place := Field(job.map, index, holder, ChildrenAt) - 1 END;
+    IF (up >= 0) & (MajorOf(job.map, data, index, up) = 5) & ~ODD(place - Field(job.map, index, up, ChildrenAt)) THEN job.holding := up END;
+    holder := up
+  END;
+  WHILE job.current >= 0 DO Close(job, data, index, places, 0, TRUE) END
+END Abandon;
+
+(* ---- The two passes ---- *)
+
+(* The head at at says that more follows than there is: at least a byte for
+   each byte of a string and each item of an array, and two for each entry of
+   a map. Then the input is broken, whatever the limits are. *)
+PROCEDURE Promises(data: ARRAY OF BYTE; at, rest: INTEGER): BOOLEAN;
+VAR h: Head; major: INTEGER;
+BEGIN
+  major := data[at] DIV 32; PlainHead(data, at, FALSE, h); DEC(rest, h.start - at); IF major = 5 THEN rest := rest DIV 2 END
+RETURN (major >= 2) & (major <= 5) & (data[at] MOD 32 # 31) & Below(rest, h.arg)   (* LIMITS.md#fixed-by-the-standard *)
+END Promises;
+
+PROCEDURE Begin(VAR job: Job; VAR r: C.Reader; VAR stack: ARRAY OF C.Frame; VAR live: Bytes.Range);
+VAR limits: C.Limits;
+BEGIN
+  IF job.strict THEN limits.policy := {C.Strict, C.Floats, C.Simples} ELSE limits.policy := {C.Indefinite, C.Floats, C.Simples} END;
+  limits.depth := job.limits.depth; IF limits.depth > LEN(stack) THEN limits.depth := LEN(stack) END;
+  limits.items := job.limits.entries; limits.payload := job.limits.bytes; limits.root := job.limits.bytes; limits.keys := 0;
+  ASSERT(C.ResetWithStack(r, stack, limits)); live.start := 0; live.count := job.window
+END Begin;
+
+PROCEDURE IsHolder(ev: C.Event): BOOLEAN;
+RETURN ev.indefinite OR (ev.kind = C.Array) OR (ev.kind = C.Map) OR (ev.kind = C.Tagged)
+END IsHolder;
+
+PROCEDURE CountAll(VAR job: Job; VAR stack: ARRAY OF C.Frame; data: ARRAY OF BYTE);
+VAR r: C.Reader; ev: C.Event; live: Bytes.Range; status: INTEGER; final: BOOLEAN;
+BEGIN
+  Begin(job, r, stack, live); job.items := 0; job.holders := 0; job.joined := 0; final := job.window = LEN(job.source) - job.origin;
+  REPEAT
+    status := C.NextWithStack(r, stack, data, live, final, ev);
+    IF (status # C.Ready) OR (ev.kind = C.Break) THEN (* nothing to count *)
+    ELSIF ev.chunk THEN INC(job.joined, ev.payload.count)
+    ELSE INC(job.items); IF IsHolder(ev) THEN INC(job.holders) END END
+  UNTIL (status # C.Ready) OR ev.complete & ~job.alone;
+  job.ended := status; job.longer := status = C.NeedMore; job.deeper := (status = C.TooDeep) & (LEN(stack) < job.limits.depth)
+END CountAll;
+
+PROCEDURE Build(VAR job: Job; VAR stack: ARRAY OF C.Frame; data: ARRAY OF BYTE; VAR index, places: ARRAY OF BYTE);
+VAR r: C.Reader; ev: C.Event; live: Bytes.Range; status, i, w, item, holder: INTEGER; h: Head; final: BOOLEAN; bits: UINT64;
+BEGIN
+  Begin(job, r, stack, live); final := job.window = LEN(job.source) - job.origin; w := job.map.width;
+  job.current := -1; job.pending := 0; job.word := HolderSize * job.holders; job.text := 0; job.holder := 0; job.odd := FALSE; job.mixed := FALSE;
+  job.failed := -1; job.second := -1; job.holding := -1; job.first := -1; job.twice := -1;
+  REPEAT
+    status := C.NextWithStack(r, stack, data, live, final, ev);
+    IF status = C.Ready THEN
+      IF ev.kind = C.Break THEN (* the holder closes below *)
+      ELSIF ev.chunk THEN
+        ASSERT(Bytes.Copy(data, ev.payload.start, ev.payload.count, index, job.text)); INC(job.text, ev.payload.count);
+        SetField(job.map, index, job.current, CountAt, Field(job.map, index, job.current, CountAt) + ev.payload.count)
+      ELSE
+        item := ev.offset;
+        IF IsHolder(ev) THEN
+          holder := job.holder; INC(job.holder); item := -1 - holder;
+          SetField(job.map, index, holder, StartAt, ev.offset); SetField(job.map, index, holder, EndAt, 0); SetField(job.map, index, holder, CountAt, 0);
+          IF (ev.kind = C.ByteString) OR (ev.kind = C.String) THEN SetField(job.map, index, holder, ChildrenAt, job.text)
+          ELSE SetField(job.map, index, holder, ChildrenAt, job.pending + 1) END;
+          SetField(job.map, index, holder, HolderAt, job.current); SetField(job.map, index, holder, PlaceAt, 0); job.current := holder
+        ELSIF ev.kind = C.Float THEN
+          ASSERT(C.AsDoubleBits(ev, bits)); IF Fold(U.ToWord(bits)) # U.ToWord(bits) THEN job.odd := TRUE END;
+          IF job.strict THEN PlainHead(data, ev.offset, FALSE, h); IF h.first # data[ev.offset] THEN Fail(job, C.NotMinimal, ev.offset) END END
+        END;
+        PutPlace(places, job.pending * w, w, item); INC(job.pending);
+        IF ev.depth = 0 THEN job.root := item END
+      END;
+      i := 0; WHILE (i < ev.closed) & (job.failed < 0) DO Close(job, data, index, places, ev.offset + ev.size, FALSE); INC(i) END;
+      IF ev.complete THEN job.size := ev.offset + ev.size END
+    END
+  UNTIL (status # C.Ready) OR (job.failed >= 0) OR ev.complete & ~job.alone;
+  IF job.failed < 0 THEN
+    ASSERT(status = job.ended);            (* both passes saw the same *)
+    IF (status = C.TooLarge) OR (status = C.TooMany) THEN
+      IF Promises(data, C.ErrorAt(r), LEN(job.source) - job.origin - C.ErrorAt(r)) THEN status := C.Truncated END
+    END;
+    IF (status # C.Ready) & (status # C.End) THEN Fail(job, status, C.ErrorAt(r)) END
+  END;
+  IF job.failed >= 0 THEN Abandon(job, data, index, places)
+  ELSE ASSERT((job.holder = job.holders) & (job.text = job.joined)) END;
+  IF ~job.writing OR (job.failed >= 0) THEN job.index := Frozen(index, job.map.base + job.word * w)
+  ELSE i := job.map.texts; Encode(job.map, data, index, job.root, places, i, 7FFFFFFFFFFFFFFFH); job.out := FrozenPart(places, job.map.texts, i - job.map.texts) END;   (* LIMITS.md#fixed-by-the-standard *)
+  job.done := TRUE
+END Build;
+
+(* From one array to the next: the bytes, the index, the places of what is open. *)
+PROCEDURE Work(VAR job: Job; VAR stack: ARRAY OF C.Frame; VAR data, index, new: ARRAY OF BYTE);
+CONST
+  Narrow = 80000000H;   (* LIMITS.md#fixed-by-the-standard *)
+  Longer = 8;                              (* The deterministic head of a holder may have so many bytes more. *)
+VAR i, words: INTEGER;
+BEGIN
+  INC(job.step);
+  IF job.joining THEN
+    IF job.step = 1 THEN new := job.source; WithBytes(LEN(job.places), job, stack, new, index)
+    ELSIF job.step = 2 THEN new := job.places; WithBytes((job.join.before + job.join.more + 3) * job.map.width, job, stack, data, new)
+    ELSE Splice(job, data, index, new) END
+  ELSIF job.step = 1 THEN
+    IF job.window = LEN(job.source) THEN new := job.source
+    ELSE FOR i := 0 TO job.window - 1 DO new[i] := job.source[job.origin + i] END END;
+    CountAll(job, stack, new);
+    IF job.longer OR job.deeper THEN job.done := TRUE
+    ELSE
+      words := HolderSize * job.holders + job.items + job.items DIV 2; job.map.base := job.joined; job.map.width := 4;
+      IF (job.limits.bytes >= Narrow) OR (words >= Narrow) OR (job.window + Longer * job.holders >= Narrow) THEN job.map.width := 8 END;
+      WithBytes(job.map.base + words * job.map.width, job, stack, new, index)
+    END
+  ELSIF job.step = 2 THEN
+    (* what is open, at most job.items, and for the keys of a map three rows of half as many *)
+    job.map.texts := (3 * job.items + 1) * job.map.width; WithBytes(job.map.texts + job.window + Longer * job.holders, job, stack, data, new)
+  ELSE Build(job, stack, data, index, new) END
+END Work;
+
+(* job.failed is -1 if all is well. *)
+PROCEDURE Run(VAR job: Job);
+VAR depth: INTEGER;
+
+  PROCEDURE Least(a, b: INTEGER): INTEGER;
+  VAR n: INTEGER;
+  BEGIN n := a; IF b < a THEN n := b END
+  RETURN n
+  END Least;
+
+BEGIN
+  depth := Least(128, job.limits.depth);   (* LIMITS.md#first-reading-of-a-value *)
+  IF job.alone THEN job.window := LEN(job.source) - job.origin ELSE job.window := Least(256, LEN(job.source) - job.origin) END;   (* LIMITS.md#first-reading-of-a-value *)
+  REPEAT
+    job.done := FALSE; job.deeper := FALSE; job.longer := FALSE; job.step := 0; job.failed := 0; job.reason := C.NoSpace;
+    WithStack(depth, job);
+    IF job.deeper THEN depth := Least(4 * depth, job.limits.depth) END;
+    IF job.longer THEN job.window := Least(4 * job.window, LEN(job.source) - job.origin) END
+  UNTIL ~job.deeper & ~job.longer OR ~job.done
+END Run;
+END CBOR.Document.

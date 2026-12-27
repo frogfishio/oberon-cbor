@@ -1,0 +1,385 @@
+MODULE CBOR;
+(* Symmetric writer. Every call appends one complete head (and payload) to
+   dst[0 .. used) or returns a failure with dst and used unchanged:
+   InvalidRange for an invalid used or part, NoSpace when the bytes do not
+   fit, InvalidValue for values the encoding cannot represent and
+   InvalidUTF8 for text that is not UTF-8. Heads are always shortest.
+
+   Aliasing. A procedure that takes a source array (WriteBytes, WriteText,
+   WriteRaw, WriteBignum, WriteEvent) requires that src and dst do not
+   share storage, the rule of Bytes.Copy and Buf in the stdlib. Oberon-07z passes
+   structured value parameters by reference, and no module can tell that
+   two parameters share storage, so the rule is not
+   checked: with shared storage the written bytes are unspecified (no
+   access outside dst; status as for distinct arrays). To encode bytes
+   that already lie in the destination array, use the ...Within forms:
+   their source is a range of dst itself, read whole before anything is
+   written, so any overlap with the bytes being written is allowed. *)
+IMPORT Bytes, Binary, Buf, U := Bits.U64, UTF8 := Text.UTF8;
+
+PROCEDURE HeadSize(arg: UINT64): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF arg < U.FromWord(24) THEN n := 1
+  ELSIF arg < U.FromWord(256) THEN n := 2
+  ELSIF arg < U.FromWord(65536) THEN n := 3
+  ELSIF arg < U.FromWord(4294967296) THEN n := 5
+  ELSE n := 9
+  END
+  RETURN n
+END HeadSize;
+
+(* Store a head of the given size; space has been checked. *)
+PROCEDURE PutHead(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; major: INTEGER;
+                  arg: UINT64; size: INTEGER);
+VAR ok: BOOLEAN; v: INTEGER;
+BEGIN
+  v := U.ToWord(arg);
+  IF size = 1 THEN ok := Binary.WriteU8(dst, used, major * 32 + v)
+  ELSIF size = 2 THEN ok := Binary.WriteU8(dst, used, major * 32 + 24) & Binary.WriteU8(dst, used, v)
+  ELSIF size = 3 THEN ok := Binary.WriteU8(dst, used, major * 32 + 25) & Binary.WriteU16BE(dst, used, v)
+  ELSIF size = 5 THEN ok := Binary.WriteU8(dst, used, major * 32 + 26) & Binary.WriteU32BE(dst, used, v)
+  ELSE ok := Binary.WriteU8(dst, used, major * 32 + 27) & Binary.WriteU64BE(dst, used, arg)
+  END;
+  ASSERT(ok)
+END PutHead;
+
+(* Check room for count more bytes after used. *)
+PROCEDURE Room(dst: ARRAY OF BYTE; used, count: INTEGER): INTEGER;
+VAR status, free: INTEGER;
+BEGIN
+  free := Buf.Available(dst, used);
+  IF free < 0 THEN status := InvalidRange
+  ELSIF free < count THEN status := NoSpace
+  ELSE status := Ok
+  END
+  RETURN status
+END Room;
+
+(* The major type of a kind, or -1. *)
+PROCEDURE MajorOf(kind: INTEGER): INTEGER;
+VAR major: INTEGER;
+BEGIN
+  CASE kind OF
+    Unsigned: major := 0
+  | Negative: major := 1
+  | ByteString: major := ofBytes
+  | String: major := ofString
+  | Array: major := ofArray
+  | Map: major := ofMap
+  | Tagged: major := ofTag
+  ELSE major := -1 END
+  RETURN major
+END MajorOf;
+
+PROCEDURE Head(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; major: INTEGER; arg: UINT64): INTEGER;
+VAR status, size: INTEGER;
+BEGIN
+  size := HeadSize(arg); status := Room(dst, used, size);
+  IF status = Ok THEN PutHead(dst, used, major, arg, size) END
+  RETURN status
+END Head;
+
+(** Append the first bytes of an item, in the shortest form: its kind, and the number that belongs to it. For a
+    ByteString and a String this is the length, and you append the bytes yourself then. `kind` is one of these two,
+    Unsigned, Negative, Array, Map or Tagged. InvalidValue for every other. *)
+PROCEDURE WriteHead*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; kind: INTEGER;
+                     arg: UINT64): INTEGER;
+VAR status, major: INTEGER;
+BEGIN
+  major := MajorOf(kind);
+  IF major < 0 THEN status := InvalidValue ELSE status := Head(dst, used, major, arg) END
+  RETURN status
+END WriteHead;
+
+(** Append an unsigned integer. *)
+PROCEDURE WriteUInt64*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: UINT64): INTEGER;
+BEGIN RETURN Head(dst, used, 0, value) END WriteUInt64;
+
+(** Append the integer -1 - n. So 0 writes -1. It is for values below the smallest INTEGER; otherwise take `WriteInt`. *)
+PROCEDURE WriteNegative*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; n: UINT64): INTEGER;
+BEGIN RETURN Head(dst, used, 1, n) END WriteNegative;
+
+(** Append an integer. *)
+PROCEDURE WriteInt*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF value >= 0 THEN status := Head(dst, used, 0, U.FromWord(value))
+  ELSE status := Head(dst, used, 1, U.FromWord(-1 - value))
+  END
+  RETURN status
+END WriteInt;
+
+PROCEDURE WriteString(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; major: INTEGER;
+                      src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR status, size, errorAt: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), part.start, part.count) THEN status := InvalidRange
+  ELSIF (major = 3) & (UTF8.Validate(src, part, errorAt) # UTF8.Ok) THEN status := InvalidUTF8
+  ELSE
+    size := HeadSize(U.FromWord(part.count));
+    status := Room(dst, used, size + part.count);
+    IF status = Ok THEN
+      PutHead(dst, used, major, U.FromWord(part.count), size);
+      ok := Buf.AppendRange(dst, used, src, part); ASSERT(ok)
+    END
+  END
+  RETURN status
+END WriteString;
+
+(** Append the bytes src[part] as a byte string. `src` must be another array than `dst`. *)
+PROCEDURE WriteBytes*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER;
+                      src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+BEGIN RETURN WriteString(dst, used, 2, src, part) END WriteBytes;
+
+(** Append the bytes src[part] as a text. InvalidUTF8 if they are not UTF-8. `src` must be another array than `dst`. *)
+PROCEDURE WriteText*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER;
+                     src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+BEGIN RETURN WriteString(dst, used, 3, src, part) END WriteText;
+
+(* The same with the payload taken from buf[part]: any range of buf,
+   including one that overlaps the bytes this call writes. *)
+PROCEDURE WriteStringWithin(VAR buf: ARRAY OF BYTE; VAR used: INTEGER; major: INTEGER;
+                            part: Bytes.Range): INTEGER;
+VAR status, size, errorAt: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(buf), part.start, part.count) THEN status := InvalidRange
+  ELSIF (major = 3) & (UTF8.Validate(buf, part, errorAt) # UTF8.Ok) THEN status := InvalidUTF8
+  ELSE
+    size := HeadSize(U.FromWord(part.count));
+    status := Room(buf, used, size + part.count);
+    IF status = Ok THEN
+      (* payload first: Move reads the whole source before the head can
+         overwrite any of it *)
+      ok := Bytes.Move(buf, part.start, part.count, used + size); ASSERT(ok);
+      PutHead(buf, used, major, U.FromWord(part.count), size);
+      INC(used, part.count)
+    END
+  END
+  RETURN status
+END WriteStringWithin;
+
+(** As `WriteBytes`, for bytes that are in the same array. They may lie where this call writes. *)
+PROCEDURE WriteBytesWithin*(VAR buf: ARRAY OF BYTE; VAR used: INTEGER; part: Bytes.Range): INTEGER;
+BEGIN RETURN WriteStringWithin(buf, used, 2, part) END WriteBytesWithin;
+
+(** As `WriteText`, for bytes that are in the same array. They may lie where this call writes. *)
+PROCEDURE WriteTextWithin*(VAR buf: ARRAY OF BYTE; VAR used: INTEGER; part: Bytes.Range): INTEGER;
+BEGIN RETURN WriteStringWithin(buf, used, 3, part) END WriteTextWithin;
+
+PROCEDURE Count(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; major, n: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF n < 0 THEN status := InvalidValue ELSE status := Head(dst, used, major, U.FromWord(n)) END
+  RETURN status
+END Count;
+
+(** Append the beginning of an array of `count` items. Then append the items; nothing ends it, and nobody counts them.
+    InvalidValue for a count below 0. *)
+PROCEDURE WriteArray*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; count: INTEGER): INTEGER;
+BEGIN RETURN Count(dst, used, 4, count) END WriteArray;
+
+(** Append the beginning of a map of so many `pairs`. Then append for each a key and a value; nothing ends it, and
+    nobody counts them. InvalidValue for a number below 0. *)
+PROCEDURE WriteMap*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; pairs: INTEGER): INTEGER;
+BEGIN RETURN Count(dst, used, 5, pairs) END WriteMap;
+
+(** Append a tag. The item that you append next belongs to it. *)
+PROCEDURE WriteTag*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; tag: UINT64): INTEGER;
+BEGIN RETURN Head(dst, used, 6, tag) END WriteTag;
+
+(** Append a simple value: 0 to 23 or 32 to 255. 20 to 23 are false, true, null and undefined. InvalidValue for
+    every other number. *)
+PROCEDURE WriteSimple*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: INTEGER): INTEGER;
+VAR status: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF (value < 0) OR (value > 255) OR (value >= 24) & (value <= 31) THEN status := InvalidValue   (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF value < 24 THEN   (* LIMITS.md#fixed-by-the-standard *)
+    status := Room(dst, used, 1);
+    IF status = Ok THEN ok := Binary.WriteU8(dst, used, 0E0H + value) END
+  ELSE
+    status := Room(dst, used, 2);
+    IF status = Ok THEN ok := Binary.WriteU8(dst, used, 0F8H) & Binary.WriteU8(dst, used, value) END
+  END
+  RETURN status
+END WriteSimple;
+
+(** Append false or true. *)
+PROCEDURE WriteBool*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF value THEN status := WriteSimple(dst, used, 21) ELSE status := WriteSimple(dst, used, 20) END
+  RETURN status
+END WriteBool;
+
+(** Append null. *)
+PROCEDURE WriteNull*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+BEGIN RETURN WriteSimple(dst, used, 22) END WriteNull;
+
+(** Append undefined. *)
+PROCEDURE WriteUndefined*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+BEGIN RETURN WriteSimple(dst, used, 23) END WriteUndefined;
+
+(** Append a float of 2, 4 or 8 bytes from its bits, without shortening it. InvalidValue for another `width`, or
+    for bits that do not fit in it. *)
+PROCEDURE WriteFloatBits*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; width: INTEGER;
+                          bits: UINT64): INTEGER;
+VAR status: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF ~((width = 2) & (bits < U.FromWord(65536)) OR (width = 4) & (bits < U.FromWord(4294967296))   (* LIMITS.md#fixed-by-the-standard *)
+       OR (width = 8)) THEN
+    status := InvalidValue
+  ELSE
+    status := Room(dst, used, 1 + width);
+    IF status = Ok THEN
+      IF width = 2 THEN ok := Binary.WriteU8(dst, used, 0F9H) & Binary.WriteU16BE(dst, used, U.ToWord(bits))
+      ELSIF width = 4 THEN ok := Binary.WriteU8(dst, used, 0FAH) & Binary.WriteU32BE(dst, used, U.ToWord(bits))
+      ELSE ok := Binary.WriteU8(dst, used, 0FBH) & Binary.WriteU64BE(dst, used, bits)
+      END;
+      ASSERT(ok)
+    END
+  END
+  RETURN status
+END WriteFloatBits;
+
+(** Append a 64-bit float, given by its bits, in the shortest form that keeps it exactly, also a NaN. *)
+PROCEDURE WriteDoubleBits*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; bits: UINT64): INTEGER;
+VAR w, status: INTEGER;
+BEGIN
+  w := U.ToWord(bits);
+  IF Fits(w, 5, 10) THEN status := WriteFloatBits(dst, used, 2, U.FromWord(Narrow(w, 5, 10)))
+  ELSIF Fits(w, 8, 23) THEN status := WriteFloatBits(dst, used, 4, U.FromWord(Narrow(w, 8, 23)))
+  ELSE status := WriteFloatBits(dst, used, 8, bits)
+  END
+  RETURN status
+END WriteDoubleBits;
+
+(** Append the beginning of a ByteString, String, Array or Map without a length. Append the pieces or the items, and
+    then `WriteBreak`. InvalidValue for every other `kind`. *)
+PROCEDURE WriteIndefinite*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; kind: INTEGER): INTEGER;
+VAR status: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF (kind # ByteString) & (kind # String) & (kind # Array) & (kind # Map) THEN status := InvalidValue
+  ELSE
+    status := Room(dst, used, 1);
+    IF status = Ok THEN ok := Binary.WriteU8(dst, used, MajorOf(kind) * 32 + 31) END
+  END
+  RETURN status
+END WriteIndefinite;
+
+(** Append the end of what `WriteIndefinite` began. *)
+PROCEDURE WriteBreak*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR status: INTEGER; ok: BOOLEAN;
+BEGIN
+  status := Room(dst, used, 1);
+  IF status = Ok THEN ok := Binary.WriteU8(dst, used, 0FFH) END
+  RETURN status
+END WriteBreak;
+
+(** Append bytes that are CBOR already, as they are. Nobody checks them. `src` must be another array than `dst`. *)
+PROCEDURE WriteRaw*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER;
+                    src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR status: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), part.start, part.count) THEN status := InvalidRange
+  ELSE
+    status := Room(dst, used, part.count);
+    IF status = Ok THEN ok := Buf.AppendRange(dst, used, src, part); ASSERT(ok) END
+  END
+  RETURN status
+END WriteRaw;
+
+(** As `WriteRaw`, for bytes that are in the same array. They may lie where this call writes. *)
+PROCEDURE WriteRawWithin*(VAR buf: ARRAY OF BYTE; VAR used: INTEGER; part: Bytes.Range): INTEGER;
+VAR status: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(buf), part.start, part.count) THEN status := InvalidRange
+  ELSE
+    status := Room(buf, used, part.count);
+    IF status = Ok THEN
+      ok := Bytes.Move(buf, part.start, part.count, used); ASSERT(ok); INC(used, part.count)
+    END
+  END
+  RETURN status
+END WriteRawWithin;
+
+(** Append an integer of any size: src[part] is its magnitude, the highest byte first. With `negative` it is the
+    integer -1 - magnitude. Zeros in front are left out, and what fits in 8 bytes is written as an ordinary integer.
+    `src` must be another array than `dst`. *)
+PROCEDURE WriteBignum*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; negative: BOOLEAN;
+                       src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR status, i, start, count, size, tag: INTEGER; u: UINT64; v: Bytes.Range;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), part.start, part.count) THEN status := InvalidRange
+  ELSE
+    start := part.start; count := part.count;
+    WHILE (count > 0) & (src[start] = 0) DO INC(start); DEC(count) END;
+    IF negative THEN tag := 3 ELSE tag := 2 END;
+    IF count <= 8 THEN
+      u := U.FromWord(0);
+      FOR i := start TO start + count - 1 DO
+        u := U.WrapAdd(U.WrapMultiply(u, U.FromWord(256)), U.FromWord(src[i]))
+      END;
+      status := Head(dst, used, tag - 2, u)
+    ELSE
+      size := HeadSize(U.FromWord(count));
+      status := Room(dst, used, 1 + size + count);
+      IF status = Ok THEN
+        v.start := start; v.count := count;
+        status := Head(dst, used, 6, U.FromWord(tag)); ASSERT(status = Ok);
+        status := WriteString(dst, used, 2, src, v); ASSERT(status = Ok)
+      END
+    END
+  END
+  RETURN status
+END WriteBignum;
+
+(** As `WriteBignum`, for a magnitude that is in the same array. It may lie where this call writes. *)
+PROCEDURE WriteBignumWithin*(VAR buf: ARRAY OF BYTE; VAR used: INTEGER; negative: BOOLEAN;
+                             part: Bytes.Range): INTEGER;
+VAR status, i, start, count, size, tag: INTEGER; u: UINT64; ok: BOOLEAN;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(buf), part.start, part.count) THEN status := InvalidRange
+  ELSE
+    start := part.start; count := part.count;
+    WHILE (count > 0) & (buf[start] = 0) DO INC(start); DEC(count) END;
+    IF negative THEN tag := 3 ELSE tag := 2 END;
+    IF count <= 8 THEN
+      (* the value is read whole before the head is written *)
+      u := U.FromWord(0);
+      FOR i := start TO start + count - 1 DO
+        u := U.WrapAdd(U.WrapMultiply(u, U.FromWord(256)), U.FromWord(buf[i]))
+      END;
+      status := Head(buf, used, tag - 2, u)
+    ELSE
+      size := HeadSize(U.FromWord(count));
+      status := Room(buf, used, 1 + size + count);
+      IF status = Ok THEN
+        ok := Bytes.Move(buf, start, count, used + 1 + size); ASSERT(ok);
+        PutHead(buf, used, 6, U.FromWord(tag), 1);
+        PutHead(buf, used, 2, U.FromWord(count), size);
+        INC(used, count)
+      END
+    END
+  END
+  RETURN status
+END WriteBignumWithin;
+
+(** Append an event that a Reader gave, for example to copy a stream and leave something out. `data` is the array that
+    it was read from, and must be another than `dst`. Numbers get their shortest form, floats keep their width. *)
+PROCEDURE WriteEvent*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER;
+                      data: ARRAY OF BYTE; ev: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ev.kind = Break THEN status := WriteBreak(dst, used)
+  ELSIF ev.indefinite THEN status := WriteIndefinite(dst, used, ev.kind)
+  ELSIF (ev.kind = ByteString) OR (ev.kind = String) THEN
+    status := WriteString(dst, used, MajorOf(ev.kind), data, ev.payload)
+  ELSIF MajorOf(ev.kind) >= 0 THEN status := Head(dst, used, MajorOf(ev.kind), ev.arg)
+  ELSIF ev.kind = Float THEN status := WriteFloatBits(dst, used, ev.width, ev.arg)
+  ELSE status := WriteSimple(dst, used, U.ToWord(ev.arg))
+  END
+  RETURN status
+END WriteEvent;
+
+END CBOR.

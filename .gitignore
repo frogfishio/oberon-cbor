@@ -1,0 +1,14 @@
+/packages/
+/build/
+/.bosun/
+/.gritpack/
+__pycache__/
+QUALIFICATION.md
+/evidence/
+/*HANDOFF.md
+/RC3-MIGRATION.md
+.observer/
+/gritpack.lock
+/observer.*
+/observations/
+/bar.json

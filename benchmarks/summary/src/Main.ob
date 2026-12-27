@@ -1,0 +1,106 @@
+MODULE Main;
+(* Summary of a benchmark run: bench CORPUS REPS | summary
+   Reads the lines "workload rep nanoseconds checksum" of the client, checks every checksum against the
+   number that the formula of the corpus gives, leaves out repetition 0 as warm-up, and prints median,
+   quartiles, minimum and throughput. Status 1 when a checksum is wrong or a line is not one. *)
+IMPORT C := IO.Console, IO, Text;
+
+CONST
+  Records = 4000; Size = 357055; Items = 1 + 16 * Records;      (* the root, and 16 items in each record *)
+  MostNames = 20; MostReps = 1000;
+
+VAR
+  input: ARRAY 4000000 OF BYTE; total: INTEGER;
+  name: ARRAY MostNames OF STRING; count: ARRAY MostNames OF INTEGER; time: ARRAY MostNames, MostReps OF INTEGER; names: INTEGER;
+
+PROCEDURE Tell(s: STRING);
+BEGIN ASSERT(C.PrintLine(s) = 0)
+END Tell;
+
+PROCEDURE Expected(what: STRING): INTEGER;
+VAR sum, i: INTEGER;
+BEGIN
+  sum := 1;
+  IF what = "bytes" THEN sum := Size
+  ELSIF (what = "scan") OR (what = "scan-det") THEN sum := Items
+  ELSIF what = "tree" THEN sum := Records
+  ELSIF what = "lookup" THEN                       (* the numbers of the records and the lengths of gold, silver and bronze *)
+    sum := 0; FOR i := 0 TO Records - 1 DO INC(sum, i + 6 - 2 * ORD(i MOD 3 = 0)) END
+  END
+RETURN sum
+END Expected;
+
+PROCEDURE Known(what: STRING): BOOLEAN;
+RETURN (what = "bytes") OR (what = "scan") OR (what = "scan-det") OR (what = "encode") OR (what = "tree") OR (what = "lookup") OR (what = "serialize")
+END Known;
+
+(* The word at i, which moves to the next one. *)
+PROCEDURE Word(VAR i: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  WHILE (i < total) & (input[i] # 32) & (input[i] # 10) DO s := s + STR(CHR(input[i])); INC(i) END; IF i < total THEN IF input[i] = 32 THEN INC(i) END END
+RETURN s
+END Word;
+
+PROCEDURE Number(VAR i: INTEGER; VAR ok: BOOLEAN): INTEGER;
+VAR value, at: INTEGER;
+BEGIN value := 0; IF Text.ParseInt(Word(i), value, at) # 0 THEN ok := FALSE END
+RETURN value
+END Number;
+
+(* Keep the times in order. *)
+PROCEDURE Insert(what: STRING; nanoseconds: INTEGER);
+VAR k, i: INTEGER;
+BEGIN
+  k := 0; WHILE (k < names) & (name[k] # what) DO INC(k) END; IF k = names THEN name[k] := what; count[k] := 0; INC(names) END;
+  i := count[k]; WHILE (i > 0) & (time[k, i - 1] > nanoseconds) DO time[k, i] := time[k, i - 1]; DEC(i) END; time[k, i] := nanoseconds; INC(count[k])
+END Insert;
+
+(* The place a quarter, half or three quarters along, between two times where it falls between them. *)
+PROCEDURE Quartile(k, quarter: INTEGER): INTEGER;
+VAR place, low, part: INTEGER;
+BEGIN
+  place := quarter * (count[k] + 1); low := place DIV 4; part := place MOD 4;
+  IF low < 1 THEN low := 1; part := 0 ELSIF low >= count[k] THEN low := count[k]; part := 0 END;
+  place := time[k, low - 1]; IF part > 0 THEN INC(place, (time[k, low] - place) * part DIV 4) END
+RETURN place
+END Quartile;
+
+(* Nanoseconds as milliseconds with three places, or any number of thousandths. *)
+PROCEDURE Thousandths(n: INTEGER): STRING;
+VAR s: STRING;
+BEGIN s := Text.FromInt(1000 + n MOD 1000); ASSERT(Text.Substr(s, 1, 3, s))
+RETURN Text.FromInt(n DIV 1000) + "." + s
+END Thousandths;
+
+PROCEDURE Summary(): INTEGER;
+VAR i, k, rep, nanoseconds, sum, bad: INTEGER; what: STRING; ok: BOOLEAN;
+BEGIN
+  i := 0; bad := 0; names := 0;
+  WHILE i < total DO
+    what := Word(i);
+    IF Known(what) THEN
+      ok := TRUE; rep := Number(i, ok); nanoseconds := Number(i, ok); sum := Number(i, ok);
+      IF ~ok OR (sum # Expected(what)) THEN INC(bad); Tell("WRONG " + what + " " + Text.FromInt(rep) + ": " + Text.FromInt(sum) + ", expected " + Text.FromInt(Expected(what)))
+      ELSIF rep > 0 THEN Insert(what, nanoseconds)
+      END
+    ELSIF what # "heap" THEN INC(bad); Tell("not a workload: " + what)
+    END;
+    WHILE (i < total) & (input[i] # 10) DO INC(i) END; INC(i)
+  END;
+  FOR k := 0 TO names - 1 DO
+    Tell(name[k] + ": median " + Thousandths(Quartile(k, 2) DIV 1000) + " ms, quartiles " + Thousandths(Quartile(k, 1) DIV 1000) + " and " + Thousandths(Quartile(k, 3) DIV 1000)
+      + ", least " + Thousandths(time[k, 0] DIV 1000) + ", " + Text.FromInt(count[k]) + " times, " + Text.FromInt(Size * 1000 DIV Quartile(k, 2)) + " MB/s")
+  END;
+  IF names = 0 THEN Tell("no times"); INC(bad) END
+RETURN ORD(bad > 0)
+END Summary;
+
+PROCEDURE main*(): INTEGER;
+VAR status, n: INTEGER;
+BEGIN
+  total := 0;
+  REPEAT status := C.ReadSome(input, total, LEN(input) - total, n); IF status = IO.Ok THEN INC(total, n) END UNTIL (status # IO.Ok) OR (n = 0) OR (total = LEN(input))
+RETURN Summary()
+END main;
+END Main.

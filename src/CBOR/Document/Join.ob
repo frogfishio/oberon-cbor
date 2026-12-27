@@ -1,0 +1,191 @@
+MODULE CBOR.Document;
+(* Changing one place of a document that is settled, without reading it again.
+   What stays and what comes in is known to be valid, deterministic and in
+   order. So its bytes are copied, and its index is copied with other numbers:
+   one walk over the holders and their items, without a comparison.
+   Two things make this possible. Holders have their numbers in the order in
+   which they begin, and their tables stand in the order in which they end. So
+   the holders in one item have numbers that follow each other, and tables too. *)
+
+TYPE
+  (* The holder that is changed gets, exchanges or loses one item, or one entry if it is a map. *)
+  Join = RECORD
+    holder, number, change: INTEGER;       (* That is its item with this number. 1: a new one comes before it, 0: it is exchanged, -1: it goes. *)
+    from, to: INTEGER;                     (* These bytes go, *)
+    size: INTEGER;                         (* of so many in the document, *)
+    key, come: INTEGER;                    (* and so many come, the key first. *)
+    root, width: INTEGER;                  (* The item that comes, and how wide the places of its index are. *)
+    before, more: INTEGER;                 (* How many places the index has, and how many that of the new item. *)
+    (* The rest is found from these. *)
+    start, end, table: INTEGER;            (* Of the holder: its bytes, and where its table begins. *)
+    grown, shift, base: INTEGER;           (* Its head grows by grown, bytes behind move by shift, and the new ones begin at base. *)
+    holders, extra: INTEGER;               (* How many there are, and how many come. *)
+    first, gone: INTEGER;                  (* The holders that go: first, and so many. *)
+    low, high, wider: INTEGER              (* Their tables go too, from low to high. That of the holder grows by wider. *)
+  END;
+
+(* How many places the table of a holder takes. *)
+PROCEDURE TableOf(m: Layout; data, index: ARRAY OF BYTE; holder, start: INTEGER): INTEGER;
+VAR n, major: INTEGER;
+BEGIN
+  major := data[start] DIV 32; n := 1;
+  IF major # 6 THEN n := Field(m, index, holder, CountAt); IF major = 5 THEN n := 3 * n END END
+RETURN n
+END TableOf;
+
+(* The first table begins behind the last holder. *)
+PROCEDURE HoldersOf(m: Layout; index: ARRAY OF BYTE): INTEGER;
+VAR n, at, least: INTEGER;
+BEGIN
+  n := 0; least := 7FFFFFFFFFFFFFFFH;   (* LIMITS.md#fixed-by-the-standard *)
+  WHILE n * HolderSize < least DO at := Field(m, index, n, ChildrenAt); IF at < least THEN least := at END; INC(n) END
+RETURN n
+END HoldersOf;
+
+PROCEDURE FindParts(VAR j: Join; m, other: Layout; data, index: ARRAY OF BYTE);
+VAR h, at, stop: INTEGER;
+BEGIN
+  j.start := Field(m, index, j.holder, StartAt); j.end := Field(m, index, j.holder, EndAt); j.table := Field(m, index, j.holder, ChildrenAt);
+  j.holders := HoldersOf(m, index); j.extra := 0; IF j.root < 0 THEN j.extra := HoldersOf(other, index) END;
+  j.first := j.holder + 1; WHILE (j.first < j.holders) & (Field(m, index, j.first, StartAt) < j.from) DO INC(j.first) END;
+  h := j.first; j.low := j.table; j.high := 0;
+  WHILE (h < j.holders) & (Field(m, index, h, StartAt) < j.to) DO
+    at := Field(m, index, h, ChildrenAt); IF at < j.low THEN j.low := at END;
+    INC(at, TableOf(m, data, index, h, Field(m, index, h, StartAt))); IF at > j.high THEN j.high := at END; INC(h)
+  END;
+  j.gone := h - j.first;
+  IF j.gone = 0 THEN                       (* the new tables come before the first one of the next item, if there is one *)
+    IF (h < j.holders) & (Field(m, index, h, StartAt) < j.end) THEN
+      stop := Field(m, index, h, EndAt);
+      WHILE (h < j.holders) & (Field(m, index, h, StartAt) < stop) DO at := Field(m, index, h, ChildrenAt); IF at < j.low THEN j.low := at END; INC(h) END
+    END;
+    j.high := j.low
+  END
+END FindParts;
+
+(* Where a byte is that stays, and an item. *)
+PROCEDURE Moved(j: Join; at: INTEGER): INTEGER;
+BEGIN IF at >= j.to THEN INC(at, j.shift) ELSIF at > j.start THEN INC(at, j.grown) END
+RETURN at
+END Moved;
+
+PROCEDURE NewItem(j: Join; item: INTEGER): INTEGER;
+BEGIN IF item >= 0 THEN INC(item, j.base + j.key) ELSE DEC(item, j.first) END
+RETURN item
+END NewItem;
+
+(* The items of a table, or some of them, from one index to the other. Nearly all of the time goes here, so the numbers are taken out of
+   the record, and places of four bytes have a way of their own. *)
+PROCEDURE MoveItems(j: Join; m, new: Layout; index: ARRAY OF BYTE; VAR out: ARRAY OF BYTE; from, to, count: INTEGER; own: BOOLEAN);
+VAR i, x, start, stop, near, far, first, more: INTEGER;
+BEGIN
+  start := j.start; stop := j.to; near := j.grown; far := j.shift; first := -1 - j.first; more := j.extra - j.gone;
+  IF ~own THEN stop := 0; far := j.base + j.key; first := -1; more := j.first END;
+  from := m.base + from * m.width; to := to * new.width;
+  FOR i := 1 TO count DO
+    IF m.width = 4 THEN x := LSL(index[from + 3], 24) + LSL(index[from + 2], 16) + LSL(index[from + 1], 8) + index[from]; IF x >= 80000000H THEN DEC(x, 100000000H) END   (* LIMITS.md#fixed-by-the-standard *)
+    ELSE x := GetPlace(index, from, m.width) END;
+    IF x >= stop THEN INC(x, far) ELSIF x > start THEN INC(x, near) ELSIF x <= first THEN DEC(x, more) END;
+    IF new.width = 4 THEN out[to] := x MOD 256; out[to + 1] := ASR(x, 8) MOD 256; out[to + 2] := ASR(x, 16) MOD 256; out[to + 3] := ASR(x, 24) MOD 256
+    ELSE PutPlace(out, to, new.width, x) END;
+    INC(from, m.width); INC(to, new.width)
+  END
+END MoveItems;
+
+(* The numbers from 0 on: where the entries of a map were in the input, in order. *)
+PROCEDURE PutRow(VAR out: ARRAY OF BYTE; at, width, count: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO count - 1 DO
+    IF width = 4 THEN out[at] := i MOD 256; out[at + 1] := ASR(i, 8) MOD 256; out[at + 2] := ASR(i, 16) MOD 256; out[at + 3] := ASR(i, 24) MOD 256
+    ELSE PutPlace(out, at, width, i) END;
+    INC(at, width)
+  END
+END PutRow;
+
+(* A holder with its table. own: it was in the document. *)
+PROCEDURE MoveHolder(j: Join; m, new: Layout; data, index: ARRAY OF BYTE; VAR out: ARRAY OF BYTE; h: INTEGER; own: BOOLEAN);
+VAR start, at, end, table, count, major, up, place, to, tables, i, parts, skip, to2: INTEGER;
+BEGIN
+  at := Field(m, index, h, StartAt); end := Field(m, index, h, EndAt); table := Field(m, index, h, ChildrenAt); count := Field(m, index, h, CountAt);
+  up := Field(m, index, h, HolderAt); place := Field(m, index, h, PlaceAt); tables := (j.holders + j.extra - j.gone) * HolderSize; start := at; skip := 0;
+  IF own THEN
+    to := h; IF h >= j.first THEN INC(to, j.extra - j.gone) END;
+    IF (at >= j.to) OR (h <= j.holder) & (end >= j.end) THEN      (* it ends behind the change *)
+      i := j.more - j.extra * HolderSize - (j.high - j.low); IF (at >= j.end) OR (h < j.holder) THEN INC(i, j.wider) END;
+      INC(end, j.shift)
+    ELSE i := 0; IF end > j.start THEN INC(end, j.grown) END END;
+    to2 := table - j.holders * HolderSize + tables + i;
+    IF (up = j.holder) & (place DIV 2 >= j.number) THEN INC(place, 2 * j.change) END;   (* LIMITS.md#fixed-by-the-standard *)
+    at := Moved(j, at); IF up >= j.first THEN INC(up, j.extra - j.gone) END
+  ELSE
+    to := h + j.first; to2 := table - j.extra * HolderSize + tables + j.low - j.holders * HolderSize; start := at + j.size + j.key;
+    INC(at, j.base + j.key); INC(end, j.base + j.key);
+    IF up < 0 THEN up := j.holder; place := 2 * j.number ELSE INC(up, j.first) END
+  END;
+  major := data[start] DIV 32; parts := count; IF major = 6 THEN parts := 1 ELSIF major = 5 THEN parts := 2 * count END;
+  IF own & (h = j.holder) THEN             (* its table gets a gap where the change is *)
+    skip := 1; IF major = 5 THEN skip := 2 END;
+    i := j.number * skip; MoveItems(j, m, new, index, out, table, to2, i, TRUE); IF j.change <= 0 THEN INC(i, skip) END;
+    MoveItems(j, m, new, index, out, table + i, to2 + i + skip * j.change, parts - i, TRUE);
+    i := to2 + j.number * skip;
+    IF j.change >= 0 THEN PutPlace(out, (i + skip - 1) * new.width, new.width, NewItem(j, j.root)) END;
+    IF (major = 5) & (j.change = 0) THEN MoveItems(j, m, new, index, out, table + i - to2, i, 1, TRUE)
+    ELSIF (major = 5) & (j.change > 0) THEN PutPlace(out, i * new.width, new.width, j.base) END;
+    INC(parts, skip * j.change); IF major < 6 THEN INC(count, j.change) END   (* LIMITS.md#fixed-by-the-standard *)
+  ELSE MoveItems(j, m, new, index, out, table, to2, parts, own) END;
+  IF major = 5 THEN PutRow(out, (to2 + parts) * new.width, new.width, count) END;
+  SetField(new, out, to, StartAt, at); SetField(new, out, to, EndAt, end); SetField(new, out, to, CountAt, count);
+  SetField(new, out, to, ChildrenAt, to2); SetField(new, out, to, HolderAt, up); SetField(new, out, to, PlaceAt, place)
+END MoveHolder;
+
+(* data: the bytes of the document, and behind them those that come. index: both indexes in the same way. *)
+PROCEDURE Splice(VAR job: Job; data, index: ARRAY OF BYTE; VAR out: ARRAY OF BYTE);
+VAR j: Join; m, other, new: Layout; h: Head; head: BYTES; major, i: INTEGER;
+BEGIN
+  j := job.join; m := job.map; new := m; other.width := j.width; other.base := j.before * m.width; FindParts(j, m, other, data, index);
+  major := data[j.start] DIV 32; PlainHead(data, j.start, FALSE, h); i := h.start - j.start;
+  IF major = 6 THEN head := FrozenPart(data, j.start, i) ELSE head := HeadBytes(major, Field(m, index, j.holder, CountAt) + j.change) END;
+  j.grown := LEN(head) - i; j.base := j.from + j.grown; j.shift := j.grown + j.come - (j.to - j.from);
+  j.wider := 0; IF major = 5 THEN j.wider := 3 * j.change ELSIF major = 4 THEN j.wider := j.change END;
+  job.out := FrozenPart(data, 0, j.start) + head + FrozenPart(data, j.start + i, j.from - j.start - i) + FrozenPart(data, j.size, j.come)
+    + FrozenPart(data, j.to, j.size - j.to);
+  FOR i := 0 TO j.holders - 1 DO IF (i < j.first) OR (i >= j.first + j.gone) THEN MoveHolder(j, m, new, data, index, out, i, TRUE) END END;
+  FOR i := 0 TO j.extra - 1 DO MoveHolder(j, other, new, data, index, out, i, FALSE) END;
+  i := j.before + j.more - j.gone * HolderSize - (j.high - j.low) + j.wider; job.index := Frozen(out, i * m.width); job.done := TRUE
+END Splice;
+
+(* Whether v is a whole document whose places can be moved. *)
+PROCEDURE CanJoin(v: Value): BOOLEAN;
+VAR start, size: INTEGER;
+BEGIN IF v.settled & (v.holder < 0) & (v.item < 0) THEN Extent(v, start, size) ELSE size := -1 END
+RETURN size = LEN(v.data)
+END CanJoin;
+
+(* Change doc in one place. more is what comes, a document that is settled, and
+   key the deterministic bytes of its key if there is one. FALSE, and nothing
+   changed, if it cannot be done in this way. *)
+PROCEDURE Joined(VAR doc: Value; VAR join: Join; key: BYTES; more: Value): BOOLEAN;
+CONST Narrow = 80000000H; Longer = 8;   (* LIMITS.md#fixed-by-the-standard *)
+VAR job: Job; v: Value; ok: BOOLEAN; tag: Head;
+BEGIN
+  HeadAt(doc, FieldOf(doc, join.holder, StartAt), FALSE, tag);
+  ok := (tag.first DIV 32 # 6) OR (tag.arg # 2) & (tag.arg # 3);            (* what is after these can become an integer *)
+  IF ok & (join.change >= 0) THEN ok := more.settled END;
+  IF ok THEN
+    join.size := LEN(doc.data); join.before := LEN(doc.index) DIV doc.width; join.width := 4; join.root := 0; join.key := LEN(key);
+    job.source := doc.data; job.places := doc.index;
+    IF join.change >= 0 THEN
+      join.root := more.item; join.width := more.width; job.source := job.source + key + more.data; job.places := job.places + more.index;
+      IF more.item < 0 THEN join.more := LEN(more.index) DIV more.width END
+    END;
+    join.come := LEN(job.source) - join.size;
+    job.map.width := doc.width; ok := (doc.width = 8) OR (LEN(job.source) + Longer < Narrow) & (join.before + join.more + 3 < Narrow)
+  END;
+  IF ok THEN
+    job.joining := TRUE; job.join := join; job.window := LEN(job.source); WithStack(1, job); ok := job.done;
+    IF ok THEN v := doc; v.data := job.out; v.index := job.index; GoTo(v, doc.item, -1, 0); doc := v END
+  END
+RETURN ok
+END Joined;
+END CBOR.Document.

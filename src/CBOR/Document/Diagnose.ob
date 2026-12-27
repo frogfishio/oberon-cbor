@@ -1,0 +1,51 @@
+MODULE CBOR.Document;
+(* The notation of RFC 8949, section 8. *)
+IMPORT C := CBOR, Diag := CBOR.Diag, Bytes;
+
+(* A number, a simple value, or what begins with one: all that is in its first bytes. *)
+PROCEDURE HeadText(h: Head): STRING;
+VAR data, text: ARRAY 64 OF BYTE; none: ARRAY 1 OF BYTE; part: Bytes.Range; limits: C.Limits; used, i, size, at, x: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  size := 0; IF h.first MOD 32 >= 24 THEN size := LSL(1, h.first MOD 32 - 24) END;   (* LIMITS.md#fixed-by-the-standard *)
+  data[0] := h.first; x := h.arg; FOR i := size TO 1 BY -1 DO data[i] := x MOD 256; x := ASR(x, 8) END;
+  part.start := 0; part.count := size + 1; used := 0; C.Full(limits); ASSERT(Diag.Render(data, part, limits, none, text, used, at) = Diag.Ok)
+RETURN Decoded(Frozen(text, used), 0, used)
+END HeadText;
+
+(** A value as text, for people and for tests, in the diagnostic notation of RFC 8949, section 8: {"a": [1, 1.5], 3: h'01ff'}. It is on one
+    line, with the keys of a map in order. Control characters in texts are escaped. It shows everything, also what is secret. There is no
+    call that reads it again. Empty for None. *)
+PROCEDURE Diagnose*(v: Value): STRING;
+VAR s: STRING; w: Value; h: Head; depth, holder, place, major: INTEGER; moved: BOOLEAN;
+BEGIN
+  IF v.kind # None THEN
+    w := v; depth := 0;
+    REPEAT
+      HeadIn(w, w.item, FALSE, h); moved := FALSE; holder := -1 - w.item;
+      CASE w.kind OF
+        String: s := TakeText(s) + Quoted(TextOf(w, h))
+      | ByteString: s := TakeText(s) + ("h'" + HexText(Octets(w, h)) + "'")
+      | Array: s := TakeText(s) + "["; IF h.parts > 0 THEN GoTo(w, ItemAt(w, holder, 0), holder, 0); moved := TRUE ELSE s := TakeText(s) + "]" END
+      | Map: s := TakeText(s) + "{"; IF h.parts > 0 THEN GoTo(w, ItemAt(w, holder, 0), holder, 1); moved := TRUE ELSE s := TakeText(s) + "}" END
+      | Tagged: s := TakeText(s) + (UnsignedText(h.arg) + "("); GoTo(w, ItemAt(w, holder, 0), holder, 0); moved := TRUE
+      ELSE
+        IF h.first DIV 32 = 6 THEN s := TakeText(s) + (UnsignedText(h.arg) + "(h'" + HexText(Octets(w, h)) + "')")
+        ELSE s := TakeText(s) + HeadText(h) END
+      END;
+      IF moved THEN INC(depth) END;
+      WHILE ~moved & (depth > 0) DO           (* to the next part of the same holder, or out of it *)
+        holder := w.holder; place := w.place DIV 2; major := w.data[FieldOf(w, holder, StartAt)] DIV 32; moved := TRUE;
+        IF (major = 5) & ODD(w.place) THEN s := TakeText(s) + ": "; GoTo(w, ItemAt(w, holder, 2 * place + 1), holder, 2 * place)
+        ELSIF (major # 6) & (place + 1 < FieldOf(w, holder, CountAt)) THEN
+          s := TakeText(s) + ", ";
+          IF major = 5 THEN GoTo(w, ItemAt(w, holder, 2 * place + 2), holder, 2 * place + 3) ELSE GoTo(w, ItemAt(w, holder, place + 1), holder, 2 * place + 2) END
+        ELSE
+          IF major = 5 THEN s := TakeText(s) + "}" ELSIF major = 4 THEN s := TakeText(s) + "]" ELSE s := TakeText(s) + ")" END;
+          GoToHolder(w, holder); DEC(depth); moved := FALSE
+        END
+      END
+    UNTIL ~moved
+  END
+RETURN s
+END Diagnose;
+END CBOR.Document.

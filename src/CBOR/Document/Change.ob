@@ -1,0 +1,188 @@
+MODULE CBOR.Document;
+(* Changing a document. A Value never changes: each call here makes a new document
+   with something else in one place. The first change of a document that was read
+   writes it anew in the deterministic form, and reads that. Those after it join
+   the old document and what is new, see Join.ob. *)
+
+(* The first bytes of an item. *)
+PROCEDURE HeadBytes(major, arg: INTEGER): BYTES;
+VAR b: Builder;
+BEGIN EmitHead(b, major, arg)
+RETURN Loose(b)
+END HeadBytes;
+
+(* The bytes from start to end, with new in place of what is between from and to. In the array or map holder there are then more items
+   or entries by change. *)
+PROCEDURE Spliced(v: Value; holder, change, from, to: INTEGER; new: BYTES): BYTES;
+VAR start, size, at, count: INTEGER; s: BYTES;
+BEGIN
+  Extent(v, start, size); at := start;
+  IF holder >= 0 THEN
+    at := FieldOf(v, holder, StartAt); s := Slice(v.data, start, at - start); count := FieldOf(v, holder, CountAt) + change;
+    IF v.data[at] MOD 32 # 31 THEN s := s + HeadBytes(v.data[at] DIV 32, count); INC(at, HeadSize(v, at)) END
+  END
+RETURN s + Slice(v.data, at, from - at) + new + Slice(v.data, to, start + size - to)
+END Spliced;
+
+PROCEDURE Replace(VAR doc: Value; source: BYTES): INTEGER;
+VAR data: BYTES; err: Error; status: INTEGER;
+BEGIN status := Rewrite(source, data, err); IF status = Ok THEN status := Adopt(data, doc, err) END
+RETURN status
+END Replace;
+
+PROCEDURE KeyBytes(key: Wanted): BYTES;
+VAR s: BYTES;
+BEGIN s := key.source; IF LEN(s) = 0 THEN s := HeadBytes(key.first DIV 32, key.arg) + key.text END
+RETURN s
+END KeyBytes;
+
+(* What a step needs that is not there: a map with one key, an array or a tag. FALSE for an array that would begin with another
+   index than 0. *)
+PROCEDURE Make(step: Step; VAR made: BYTES): BOOLEAN;
+BEGIN
+  IF step.kind = Map THEN made := Take(made) + HeadBytes(5, 1) + KeyBytes(step.key)
+  ELSIF step.kind = Tagged THEN made := Take(made) + HeadBytes(6, step.number)
+  ELSE made := Take(made) + HeadBytes(4, 1) END
+RETURN (step.kind # Array) OR (step.number = 0)
+END Make;
+
+(* The bytes and the index of what is put in. *)
+PROCEDURE Settled(source: BYTES; VAR v: Value): INTEGER;
+VAR h: Head; major: INTEGER; b: Builder;
+BEGIN
+  major := source[0] DIV 32;
+  IF ((major < 4) OR (major = 7)) & (source[0] MOD 32 # 31) THEN          (* a single item needs no reading *)   (* LIMITS.md#fixed-by-the-standard *)
+    v.data := source; HeadAt(v, 0, FALSE, h); EmitFirst(b, h); IF h.count > 0 THEN EmitBytes(b, Slice(source, h.start, h.count)) END;
+    v.data := Loose(b); v.settled := TRUE; v.holder := -1
+  ELSIF Replace(v, source) # Ok THEN v.settled := FALSE END
+RETURN Ok
+END Settled;
+
+(* Put the bytes of a value at the path. *)
+PROCEDURE Change(VAR doc: Value; path: STRING; new: BYTES): INTEGER;
+VAR found, more: Value; step, enter: Step; at, status, holder, from, size: INTEGER; valid, making, inserting, simple: BOOLEAN; made, key: BYTES; join: Join;
+BEGIN
+  found := doc; at := 0; status := Ok; valid := TRUE; making := doc.kind = None; inserting := FALSE;
+  WHILE valid & (at < LEN(path)) DO
+    valid := NextStep(path, at, step);
+    IF valid & (status = Ok) THEN
+      IF ~making THEN
+        status := Enter(found, step);
+        IF status = Missing THEN
+          IF found.kind = Null THEN making := TRUE; status := Ok; IF ~Make(step, made) THEN status := Missing END
+          ELSIF found.kind = Map THEN making := TRUE; inserting := TRUE; status := Ok; enter := step; key := KeyBytes(step.key)
+          ELSIF found.kind = Tagged THEN (* it has another tag *)
+          ELSIF step.number = Count(found) THEN making := TRUE; inserting := TRUE; status := Ok; enter := step END
+        END
+      ELSIF ~Make(step, made) THEN status := Missing END
+    END
+  END;
+  IF ~valid THEN status := InvalidPath
+  ELSIF status = Ok THEN
+    made := Take(made) + new;
+    IF (doc.kind = None) OR ~inserting & (found.item = doc.item) THEN status := Replace(doc, made)
+    ELSE
+      simple := CanJoin(doc);
+      IF inserting THEN
+        holder := -1 - found.item; from := FieldOf(doc, holder, EndAt); size := 0; join.change := 1; join.number := Count(found);
+        IF simple & (enter.kind = Map) THEN
+          (* a key given by its bytes can have another order for looking up *)
+          simple := LEN(enter.key.source) = 0; valid := Seek(found, enter.key, join.number);
+          IF join.number < Count(found) THEN from := StartIn(found, ItemAt(found, holder, 2 * join.number)) END
+        END
+      ELSE holder := found.holder; Extent(found, from, size); join.change := 0; join.number := found.place DIV 2 END;
+      IF simple THEN join.holder := holder; join.from := from; join.to := from + size; status := Settled(made, more); simple := Joined(doc, join, key, more) END;
+      IF ~simple THEN
+        IF inserting THEN
+          from := FieldOf(doc, holder, EndAt); IF doc.data[FieldOf(doc, holder, StartAt)] MOD 32 = 31 THEN DEC(from) END;
+          status := Replace(doc, Spliced(doc, holder, 1, from, from, key + made))
+        ELSE status := Replace(doc, Spliced(doc, -1, 0, from, from + size, made)) END
+      END
+    END
+  END
+RETURN status
+END Change;
+
+(** Put a value at `path`, and make the arrays, maps and tags of the path that are not there: with "users[0].name" in an empty map, `users`
+    becomes an array with one map. So a typing mistake in a path makes a new key, without an error.
+
+    It takes the place of the value that is there, or is a new key of a map, or the next item of an array if the index is its Count.
+    A null on the way counts as nothing. A `doc` that nothing was read into becomes a new document. With the empty path, `doc` becomes `item`.
+    If `doc` is a part of a document, it becomes a document of its own, and the other is unchanged.
+
+    Missing for an index beyond the end or for another tag than the one that is there, because a tag is not replaced on the way.
+    WrongType if the path goes through something else, InvalidPath if it is not written as `Get`
+    says, InvalidState for an `item` that nothing was read into. `doc` changes only on Ok.
+
+    Every Value that you took from the document before is unchanged. The new document is in the deterministic form, so `Next` gives its keys
+    in their order and `GetSource` other bytes than came in: check a signature before you change anything.
+    Each call copies the whole document. To fill a large one, take a Builder. *)
+PROCEDURE Set*(VAR doc: Value; path: STRING; item: Value): INTEGER;
+VAR status: INTEGER;
+BEGIN IF item.kind = None THEN status := InvalidState ELSE status := Change(doc, path, SourceOf(item)) END
+RETURN status
+END Set;
+
+(** Put an integer at `path`, as `Set` does. *)
+PROCEDURE SetInt*(VAR doc: Value; path: STRING; x: INTEGER): INTEGER;
+VAR b: Builder;
+BEGIN PutInt1(b, x)
+RETURN Change(doc, path, Loose(b))
+END SetInt;
+
+(** Put a float at `path`, as `Set` does. *)
+PROCEDURE SetReal*(VAR doc: Value; path: STRING; x: REAL): INTEGER;
+VAR b: Builder;
+BEGIN PutReal1(b, x)
+RETURN Change(doc, path, Loose(b))
+END SetReal;
+
+(** Put true or false at `path`, as `Set` does. *)
+PROCEDURE SetBool*(VAR doc: Value; path: STRING; x: BOOLEAN): INTEGER;
+VAR b: Builder;
+BEGIN PutBool1(b, x)
+RETURN Change(doc, path, Loose(b))
+END SetBool;
+
+(** Put a text at `path`, as `Set` does. *)
+PROCEDURE SetText*(VAR doc: Value; path, x: STRING): INTEGER;
+VAR b: Builder;
+BEGIN PutText1(b, x)
+RETURN Change(doc, path, Loose(b))
+END SetText;
+
+(** Put a byte string at `path`, as `Set` does. *)
+PROCEDURE SetBytes*(VAR doc: Value; path: STRING; x: BYTES): INTEGER;
+VAR b: Builder;
+BEGIN PutBytes1(b, x)
+RETURN Change(doc, path, Loose(b))
+END SetBytes;
+
+(** Put null at `path`, as `Set` does. The key stays. `Remove` takes it away. *)
+PROCEDURE SetNull*(VAR doc: Value; path: STRING): INTEGER;
+VAR b: Builder;
+BEGIN PutNull1(b)
+RETURN Change(doc, path, Loose(b))
+END SetNull;
+
+(** Take the value at `path` away: in a map with its key, in an array so that the later items move up. The empty path empties `doc`, whose
+    Kind is then None.
+
+    Missing if there is nothing, and InvalidPath and WrongType as for `Get`. WrongType also for a value directly after a tag: a tag needs
+    one, so remove the tag. `doc` changes only on Ok. For the rest it is as `Set`: Values that you took before are unchanged, the new
+    document is in the deterministic form, and each call copies the whole document. *)
+PROCEDURE Remove*(VAR doc: Value; path: STRING): INTEGER;
+VAR item, empty: Value; none: BYTES; status, from, size: INTEGER; join: Join;
+BEGIN
+  status := Get(doc, path, item);
+  IF status = Ok THEN
+    IF path = "" THEN doc := empty
+    ELSIF doc.data[FieldOf(doc, item.holder, StartAt)] DIV 32 = 6 THEN status := WrongType
+    ELSE
+      Extent(item, from, size); join.holder := item.holder; join.number := item.place DIV 2; join.change := -1; join.from := Offset(item); join.to := from + size;
+      IF ~CanJoin(doc) OR ~Joined(doc, join, none, empty) THEN status := Replace(doc, Spliced(doc, item.holder, -1, join.from, join.to, none)) END
+    END
+  END
+RETURN status
+END Remove;
+END CBOR.Document.

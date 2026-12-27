@@ -1,0 +1,206 @@
+MODULE Show;
+(* What the runner prints for a case, from Model alone: the events, how every shorter input ends, the bytes
+   written again, the diagnostic notation of RFC 8949, section 8, and the place of each event. *)
+IMPORT M := Model, L := Lines;
+
+CONST Digits = 1200; Small* = 256;
+
+TYPE Big = ARRAY Digits OF INTEGER;                 (* decimal digits, the lowest first *)
+
+VAR low, mid, high, down, up: Big; at: INTEGER;       (* at: the next event of Item *)
+
+(* ---- the shortest digits of a double ---- *)
+
+PROCEDURE Times(VAR b: Big; factor: INTEGER);
+VAR i, carry: INTEGER;
+BEGIN carry := 0; FOR i := 0 TO Digits - 1 DO INC(carry, b[i] * factor); b[i] := carry MOD 10; carry := carry DIV 10 END; ASSERT(carry = 0)
+END Times;
+
+PROCEDURE From(VAR b: Big; n: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO Digits - 1 DO b[i] := n MOD 10; n := n DIV 10 END
+END From;
+
+PROCEDURE Compare(a, b: Big): INTEGER;
+VAR i: INTEGER;
+BEGIN i := Digits - 1; WHILE (i > 0) & (a[i] = b[i]) DO DEC(i) END
+RETURN a[i] - b[i]
+END Compare;
+
+(* Whether a is nearer to mid than b, where a <= mid <= b: a + b > 2 mid. A tie goes to the even digit at place. *)
+PROCEDURE Nearer(place: INTEGER): BOOLEAN;
+VAR i, carry, sum: INTEGER; twice, both: Big;
+BEGIN
+  carry := 0; FOR i := 0 TO Digits - 1 DO sum := down[i] + up[i] + carry; both[i] := sum MOD 10; carry := sum DIV 10 END;
+  twice := mid; Times(twice, 2); sum := Compare(both, twice)
+RETURN (sum > 0) OR (sum = 0) & ~ODD(down[place])
+END Nearer;
+
+(* The fewest digits that give back this double, and of those the nearest. The value is 0.ddd times ten to the
+   power point. mid is the double, and low and high are half way to its neighbours, all in the same unit. *)
+PROCEDURE Shortest(bits: INTEGER; VAR digits: ARRAY OF INTEGER; VAR count, point: INTEGER);
+VAR e, m, k, i, top, place, scale: INTEGER; even, found, downIn, upIn: BOOLEAN; best: Big;
+
+  PROCEDURE Inside(b: Big): BOOLEAN;
+  VAR a, c: INTEGER;
+  BEGIN a := Compare(b, low); c := Compare(b, high)
+  RETURN (a > 0) & (c < 0) OR even & ((a = 0) OR (c = 0))
+  END Inside;
+
+BEGIN
+  e := ORD(BITS(bits) * {0 .. 62}) DIV LSL(1, 52); m := bits MOD LSL(1, 52); even := ~ODD(m);
+  k := e - 1077; IF e > 0 THEN INC(m, LSL(1, 52)) ELSE k := -1076 END;
+  From(mid, 4 * m); From(high, 4 * m + 2); IF (m = LSL(1, 52)) & (e > 1) THEN From(low, 4 * m - 1) ELSE From(low, 4 * m - 2) END;
+  scale := 0;
+  FOR i := 1 TO k DO Times(low, 2); Times(mid, 2); Times(high, 2) END;
+  FOR i := 1 TO -k DO Times(low, 5); Times(mid, 5); Times(high, 5); INC(scale) END;      (* 1/2 is 5/10 *)
+  top := Digits - 1; WHILE mid[top] = 0 DO DEC(top) END;
+  place := top + 1; found := FALSE;
+  WHILE ~found DO
+    DEC(place); down := mid; FOR i := 0 TO place - 1 DO down[i] := 0 END; up := down;
+    IF Compare(down, mid) # 0 THEN i := place; WHILE up[i] = 9 DO up[i] := 0; INC(i) END; INC(up[i]) END;
+    downIn := Inside(down); upIn := Inside(up); found := downIn OR upIn
+  END;
+  IF downIn & (~upIn OR Nearer(place)) THEN best := down ELSE best := up END;
+  top := Digits - 1; WHILE best[top] = 0 DO DEC(top) END; i := 0; WHILE best[i] = 0 DO INC(i) END;
+  count := top - i + 1; point := top + 1 - scale; FOR k := 0 TO count - 1 DO digits[k] := best[top - k] END
+END Shortest;
+
+PROCEDURE Float(VAR l: L.Line; bits: INTEGER);
+VAR digits: ARRAY 20 OF INTEGER; count, point, i, e: INTEGER;
+
+  PROCEDURE Digit(i: INTEGER);
+  BEGIN IF i < count THEN L.Byte(l, 48 + digits[i]) ELSE L.Byte(l, 48) END
+  END Digit;
+
+BEGIN
+  e := ORD(BITS(bits) * {0 .. 62});
+  IF e > 7FF0000000000000H THEN L.Say(l, "NaN")
+  ELSE
+    IF bits < 0 THEN L.Say(l, "-") END;
+    IF e = 7FF0000000000000H THEN L.Say(l, "Infinity") ELSIF e = 0 THEN L.Say(l, "0.0")
+    ELSE
+      Shortest(bits, digits, count, point); e := point - 1;
+      IF (e >= 0) & (e < 21) THEN
+        FOR i := 0 TO e DO Digit(i) END; L.Say(l, "."); Digit(point); FOR i := point + 1 TO count - 1 DO Digit(i) END
+      ELSIF (e < 0) & (e > -7) THEN
+        L.Say(l, "0."); FOR i := 1 TO -e - 1 DO L.Say(l, "0") END; FOR i := 0 TO count - 1 DO Digit(i) END
+      ELSE
+        Digit(0); L.Say(l, "."); Digit(1); FOR i := 2 TO count - 1 DO Digit(i) END;
+        IF e < 0 THEN L.Say(l, "e-") ELSE L.Say(l, "e+") END; L.Unsigned(l, ABS(e))
+      END
+    END
+  END
+END Float;
+
+(* ---- the columns ---- *)
+
+PROCEDURE End(VAR l: L.Line);
+BEGIN L.Say(l, M.status); L.Say(l, "@"); IF M.status = "End" THEN L.Say(l, "-1") ELSE L.Unsigned(l, M.errorAt) END
+END End;
+
+PROCEDURE Trace(VAR l: L.Line; data: BYTES);
+VAR i: INTEGER; e: M.Event;
+BEGIN
+  FOR i := 0 TO M.count - 1 DO
+    e := M.events[i];
+    IF e.stop THEN L.Say(l, "x")
+    ELSIF (e.major = 7) & (e.info > 24) THEN L.Say(l, "f"); L.Unsigned(l, e.width); L.Say(l, ":"); L.HexAll(l, data, e.at + 1, e.at + e.size)
+    ELSE
+      CASE e.major OF 0: L.Say(l, "u") | 1: L.Say(l, "n") | 2: L.Say(l, "b") | 3: L.Say(l, "t") | 4: L.Say(l, "a") | 5: L.Say(l, "m") | 6: L.Say(l, "g") | 7: L.Say(l, "s") END;
+      IF e.info = 31 THEN L.Say(l, "_") ELSE L.Unsigned(l, e.arg) END;
+      IF ((e.major = 2) OR (e.major = 3)) & (e.info < 31) THEN L.Say(l, ":"); L.HexAll(l, data, e.at + 1 + e.width, e.at + e.size) END
+    END;
+    L.Say(l, " ")
+  END;
+  IF M.status = "End" THEN L.Say(l, ".") ELSE L.Say(l, "!"); End(l) END
+END Trace;
+
+(* The shortest head for a number. *)
+PROCEDURE Head(VAR l: L.Line; major, n: INTEGER);
+VAR width, i: INTEGER;
+BEGIN
+  IF (n >= 0) & (n < 24) THEN L.Hex(l, 32 * major + n)
+  ELSE
+    width := 0; IF (n < 0) OR (n >= 100000000H) THEN width := 3 ELSIF n >= 65536 THEN width := 2 ELSIF n >= 256 THEN width := 1 END;
+    L.Hex(l, 32 * major + 24 + width); FOR i := LSL(1, width) - 1 TO 0 BY -1 DO L.Hex(l, ASR(n, 8 * i) MOD 256) END
+  END
+END Head;
+
+(* Each event again with the shortest head, but a float with its width. *)
+PROCEDURE Again(VAR l: L.Line; data: BYTES);
+VAR i: INTEGER; e: M.Event;
+BEGIN
+  FOR i := 0 TO M.count - 1 DO
+    e := M.events[i];
+    IF (e.info = 31) OR (e.major = 7) & (e.info > 23) THEN L.HexAll(l, data, e.at, e.at + e.size)
+    ELSE Head(l, e.major, e.arg); IF (e.major = 2) OR (e.major = 3) THEN L.HexAll(l, data, e.at + 1 + e.width, e.at + e.size) END
+    END
+  END
+END Again;
+
+PROCEDURE Quoted(VAR l: L.Line; data: BYTES; from, to: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  L.Say(l, "\"");
+  FOR i := from TO to - 1 DO
+    IF data[i] < 32 THEN L.Say(l, "\\u00"); L.Hex(l, data[i])
+    ELSE IF (data[i] = 34) OR (data[i] = 92) THEN L.Say(l, "\\") END; L.Byte(l, data[i])
+    END
+  END;
+  L.Say(l, "\"")
+END Quoted;
+
+PROCEDURE Notation(VAR l: L.Line; data: BYTES);
+VAR e: M.Event; i, k: INTEGER;
+BEGIN
+  e := M.events[at]; INC(at);
+  IF e.major = 0 THEN L.Unsigned(l, e.arg)
+  ELSIF e.major = 1 THEN L.Say(l, "-"); IF e.arg = -1 THEN L.Say(l, "18446744073709551616") ELSIF e.arg = 7FFFFFFFFFFFFFFFH THEN L.Unsigned(l, ORD({63})) ELSE L.Unsigned(l, e.arg + 1) END
+  ELSIF (e.major = 2) & (e.info < 31) THEN L.Say(l, "h'"); L.HexAll(l, data, e.at + 1 + e.width, e.at + e.size); L.Say(l, "'")
+  ELSIF (e.major = 3) & (e.info < 31) THEN Quoted(l, data, e.at + 1 + e.width, e.at + e.size)
+  ELSIF e.major = 6 THEN L.Unsigned(l, e.arg); L.Say(l, "("); Notation(l, data); L.Say(l, ")")
+  ELSIF e.major = 7 THEN
+    IF e.info > 24 THEN Float(l, M.Widen(e.arg, e.width))
+    ELSIF e.arg = 20 THEN L.Say(l, "false") ELSIF e.arg = 21 THEN L.Say(l, "true") ELSIF e.arg = 22 THEN L.Say(l, "null") ELSIF e.arg = 23 THEN L.Say(l, "undefined")
+    ELSE L.Say(l, "simple("); L.Unsigned(l, e.arg); L.Say(l, ")")
+    END
+  ELSIF (e.major < 4) & M.events[at].stop THEN INC(at); IF e.major = 2 THEN L.Say(l, "''_") ELSE L.Say(l, "\"\"_") END
+  ELSE
+    CASE e.major OF 2, 3: L.Say(l, "(") | 4: L.Say(l, "[") | 5: L.Say(l, "{") END; IF e.info = 31 THEN L.Say(l, "_ ") END;
+    i := 0;
+    WHILE (e.info = 31) & ~M.events[at].stop OR (e.info < 31) & (i < e.arg) DO
+      IF i > 0 THEN L.Say(l, ", ") END; Notation(l, data); IF e.major = 5 THEN L.Say(l, ": "); Notation(l, data) END; INC(i)
+    END;
+    k := ORD(e.info = 31); INC(at, k); CASE e.major OF 2, 3: L.Say(l, ")") | 4: L.Say(l, "]") | 5: L.Say(l, "}") END
+  END
+END Notation;
+
+PROCEDURE Layout(VAR l: L.Line);
+VAR i, offset, depth: INTEGER; e: M.Event;
+BEGIN
+  offset := 0; depth := 0;
+  FOR i := 0 TO M.count - 1 DO
+    e := M.events[i]; L.Unsigned(l, e.at); L.Say(l, "+"); L.Unsigned(l, e.size); L.Say(l, ":w"); L.Unsigned(l, e.width); L.Say(l, ":d"); L.Unsigned(l, e.depth);
+    L.Say(l, ":c"); L.Unsigned(l, e.closed); IF e.complete THEN L.Say(l, ":r") END; L.Say(l, " ");
+    offset := e.at + e.size; depth := e.depth - e.closed;
+    IF (e.major >= 4) & (e.major <= 6) OR ((e.major = 2) OR (e.major = 3)) & (e.info = 31) THEN INC(depth) END
+  END;
+  L.Say(l, "="); L.Unsigned(l, offset); L.Say(l, "/"); L.Unsigned(l, depth)
+END Layout;
+
+(* The line that the runner must print for this case, with no line end. *)
+PROCEDURE Expected*(VAR l: L.Line; data: BYTES; policy: M.Policy);
+VAR k: INTEGER;
+BEGIN
+  M.Read(data, LEN(data), policy); Trace(l, data); L.Byte(l, 9);
+  IF LEN(data) > Small THEN L.Say(l, "-")
+  ELSE FOR k := 0 TO LEN(data) - 1 DO M.Read(data, k, policy); IF k > 0 THEN L.Say(l, ",") END; L.Unsigned(l, k); L.Say(l, ":"); End(l) END
+  END;
+  L.Byte(l, 9); IF LEN(data) > Small THEN L.Say(l, "-") ELSE L.Say(l, "ok") END; L.Byte(l, 9);
+  M.Read(data, LEN(data), policy); IF M.status = "End" THEN Again(l, data) ELSE L.Say(l, "-") END;
+  L.Byte(l, 9); IF LEN(data) > Small THEN L.Say(l, "-") ELSE L.Say(l, "ok") END; L.Byte(l, 9);
+  IF M.status = "End" THEN at := 0; WHILE at < M.count DO IF at > 0 THEN L.Say(l, ", ") END; Notation(l, data) END ELSE L.Say(l, "!"); End(l) END;
+  L.Byte(l, 9); Layout(l)
+END Expected;
+END Show.

@@ -1,0 +1,237 @@
+MODULE Main;
+(* A client of module CBOR, written against its public names only.
+   Fixture (RFC 8949 diagnostic notation):
+     {1: {"u": 18446744073709551615, "t": "Zoë", "b": h'610062', "a": [1, [2, 3]]}}
+   The expected bytes were made by an independent encoder, not by this
+   package. The client
+   1. decodes the 34 bytes arriving in 5-byte fragments through a 16-byte
+      scratch buffer (compact and reoffer the unread suffix on NeedMore),
+   2. inspects "u" (UINT64 maximum, not representable as INTEGER),
+   3. re-encodes every event, replacing "u" by u - 1, and compares with the
+      oracle's bytes; re-encodes unchanged and compares with the input,
+   4. rejects the 33-byte truncated variant with Truncated at offset 33,
+   5. checks that a too-small destination leaves its bytes untouched. *)
+IMPORT CBOR, Bytes, U := Bits.U64, C := IO.Console, Text, Writers;
+
+CONST
+  Input = "a101a461751bffffffffffffffff6174645a6fc3ab61624361006261618201820203";
+  Edited = "a101a461751bfffffffffffffffe6174645a6fc3ab61624361006261618201820203";
+  Fragment = 5;
+
+VAR failures: INTEGER;
+
+PROCEDURE Check(ok: BOOLEAN; what: STRING);
+VAR ignored: INTEGER;
+BEGIN
+  IF ok THEN ignored := C.PrintLine("ok   " + what)
+  ELSE INC(failures); ignored := C.PrintLine("FAIL " + what)
+  END
+END Check;
+
+PROCEDURE Nibble(ch: CHAR): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF (ch >= "0") & (ch <= "9") THEN n := ORD(ch) - ORD("0") ELSE n := ORD(ch) - ORD("a") + 10 END
+  RETURN n
+END Nibble;
+
+PROCEDURE FromHex(hex: STRING; VAR dst: ARRAY OF BYTE): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(hex) DIV 2 - 1 DO
+    dst[i] := Nibble(hex[2 * i]) * 16 + Nibble(hex[2 * i + 1])
+  END
+  RETURN LEN(hex) DIV 2
+END FromHex;
+
+(* Decode src[0 .. n) through a small scratch buffer, Fragment bytes at a
+   time. Re-encode into out, replacing the value that follows key "u" by
+   value - 1 when edit is set. Returns the final status. *)
+PROCEDURE Decode(src: ARRAY OF BYTE; n: INTEGER; edit: BOOLEAN;
+                 VAR out: ARRAY OF BYTE; VAR used: INTEGER;
+                 VAR u: UINT64; VAR errorAt: INTEGER): INTEGER;
+VAR r: CBOR.Reader; limits: CBOR.Limits; ev: CBOR.Event;
+    scratch: ARRAY 16 OF BYTE; live: Bytes.Range;
+    fed, status, wrote, k: INTEGER; ok, final, afterU: BOOLEAN; key: ARRAY 1 OF BYTE;
+BEGIN
+  CBOR.Defaults(limits); ok := CBOR.Reset(r, limits); ASSERT(ok);
+  live.start := 0; live.count := 0; fed := 0; used := 0; afterU := FALSE;
+  key[0] := ORD("u");
+  REPEAT
+    status := CBOR.Next(r, scratch, live, fed = n, ev);
+    IF status = CBOR.NeedMore THEN
+      (* compact the unread suffix to the front, then append a fragment *)
+      ok := Bytes.Move(scratch, live.start, live.count, 0); ASSERT(ok);
+      live.start := 0;
+      k := 0;
+      WHILE (k < Fragment) & (fed < n) & (live.count < LEN(scratch)) DO
+        scratch[live.count] := src[fed]; INC(live.count); INC(fed); INC(k)
+      END
+    ELSIF status = CBOR.Ready THEN
+      IF afterU & CBOR.AsUInt64(ev, u) & edit THEN
+        wrote := CBOR.WriteUInt64(out, used, U.WrapSubtract(u, U.FromWord(1)))
+      ELSE wrote := CBOR.WriteEvent(out, used, scratch, ev)
+      END;
+      ASSERT(wrote = CBOR.Ok);
+      afterU := (ev.kind = CBOR.String) & (ev.depth = 2) & (ev.payload.count = 1)
+                & (scratch[ev.payload.start] = key[0])
+    END;
+    final := fed = n
+  UNTIL (status # CBOR.Ready) & (status # CBOR.NeedMore);
+  errorAt := CBOR.ErrorAt(r)
+  RETURN status
+END Decode;
+
+PROCEDURE Same(a: ARRAY OF BYTE; an: INTEGER; b: ARRAY OF BYTE; bn: INTEGER): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := an = bn; i := 0;
+  WHILE same & (i < an) DO same := a[i] = b[i]; INC(i) END
+  RETURN same
+END Same;
+
+(* Arrays in each other to that depth, around each of them before and after it a
+   1, read with the caller's stack: [1, [1, [], 1], 1]. Every depth and every
+   count of closed items is checked. Returns the last status. *)
+PROCEDURE Nested(VAR stack: ARRAY OF CBOR.Frame; levels, limit: INTEGER; open: BOOLEAN; VAR errorAt: INTEGER): INTEGER;
+VAR r: CBOR.Reader; limits: CBOR.Limits; ev: CBOR.Event; data: ARRAY 5000 OF BYTE; live: Bytes.Range; i, n, status, expected: INTEGER; right: BOOLEAN;
+
+  PROCEDURE Add(b: INTEGER);
+  BEGIN data[n] := b; INC(n)
+  END Add;
+
+BEGIN
+  n := 0;
+  FOR i := 1 TO levels - 1 DO IF open THEN Add(159) ELSE Add(131) END; Add(1) END; Add(128);
+  FOR i := 1 TO levels - 1 DO Add(1); IF open THEN Add(255) END END;
+  CBOR.Defaults(limits); limits.depth := limit; INCL(limits.policy, CBOR.Indefinite); live.start := 0; live.count := n; i := 0; right := TRUE;
+  IF CBOR.ResetWithStack(r, stack, limits) THEN
+    REPEAT
+      status := CBOR.NextWithStack(r, stack, data, live, TRUE, ev);
+      IF status = CBOR.Ready THEN
+        IF i < 2 * levels - 1 THEN expected := (i + 1) DIV 2
+        ELSIF open THEN expected := levels - 1 - (i - 2 * levels + 1) DIV 2
+        ELSE expected := 3 * levels - 2 - i END;
+        IF open & (i >= 2 * levels - 1) & ~ODD(i) THEN right := right & (ev.kind = CBOR.Break) & (ev.closed = 1)
+        ELSE
+          right := right & (ev.depth = expected);
+          IF ~open & (i >= 2 * levels - 1) THEN right := right & (ev.closed = 1) END
+        END;
+        right := right & (ev.complete = (i = n - 1)); INC(i)
+      END
+    UNTIL status # CBOR.Ready;
+    IF ~right THEN status := -1 END
+  ELSE status := CBOR.InvalidValue END;
+  errorAt := CBOR.ErrorAt(r)
+  RETURN status
+END Nested;
+
+(* So many arrays that all end at once: [[[]]]. *)
+PROCEDURE Closed(VAR stack: ARRAY OF CBOR.Frame; levels: INTEGER): INTEGER;
+VAR r: CBOR.Reader; limits: CBOR.Limits; ev: CBOR.Event; data: ARRAY 1000 OF BYTE; live: Bytes.Range; i: INTEGER;
+BEGIN
+  FOR i := 0 TO levels - 2 DO data[i] := 129 END; data[levels - 1] := 128;
+  CBOR.Defaults(limits); limits.depth := levels; ASSERT(CBOR.ResetWithStack(r, stack, limits)); live.start := 0; live.count := levels;
+  WHILE CBOR.NextWithStack(r, stack, data, live, TRUE, ev) = CBOR.Ready DO END
+  RETURN ORD(ev.complete) * ev.closed
+END Closed;
+
+(* A reader on the caller's stack: deeper than MaxDepth, and never mixed up with the others. *)
+PROCEDURE Stacks;
+VAR r: CBOR.Reader; limits: CBOR.Limits; ev: CBOR.Event; live: Bytes.Range; one: ARRAY 1 OF BYTE; at, i: INTEGER; ok: BOOLEAN;
+    stack: ARRAY 1000 OF CBOR.Frame; short: ARRAY 3 OF CBOR.Frame;
+BEGIN
+  Check((Nested(stack, 1000, 1000, FALSE, at) = CBOR.End) & (Nested(stack, 1000, 1000, TRUE, at) = CBOR.End), "1,000 levels on the caller's stack");
+  ok := TRUE; FOR i := 1 TO 200 DO ok := ok & (Nested(stack, i, i, FALSE, at) = CBOR.End) & (Nested(stack, i, 1000, TRUE, at) = CBOR.End) & (Closed(stack, i) = i) END;
+  Check(ok, "every depth to 200");
+  ok := TRUE; FOR i := 1 TO 200 DO ok := ok & (Nested(stack, i + 1, i, FALSE, at) = CBOR.TooDeep) & (at = 2 * i) END;
+  Check(ok, "one level more is TooDeep, where it begins");
+  Check(Nested(short, 3, 4, FALSE, at) = CBOR.InvalidValue, "a stack shorter than the depth is refused");
+  CBOR.Defaults(limits); limits.depth := 4; one[0] := 128; live.start := 0; live.count := 1;
+  Check(CBOR.ResetWithStack(r, stack, limits) & (CBOR.Next(r, one, live, TRUE, ev) = CBOR.InvalidState), "Next refuses a reader that has another stack");
+  Check((CBOR.NextWithStack(r, short, one, live, TRUE, ev) = CBOR.InvalidState) & (live.count = 1), "a stack that became too short changes nothing");
+  Check((CBOR.NextWithStack(r, stack, one, live, TRUE, ev) = CBOR.Ready) & (live.count = 0), "and the right one goes on");
+  Check(CBOR.Reset(r, limits) & (CBOR.NextWithStack(r, stack, one, live, TRUE, ev) = CBOR.InvalidState), "NextWithStack refuses an ordinary reader");
+  INCL(limits.policy, CBOR.Deterministic); Check(~CBOR.ResetWithStack(r, stack, limits), "Deterministic needs ResetKeyed");
+  Check(~CBOR.ResetWithStack(r, stack, limits) & (CBOR.NextWithStack(r, stack, one, live, TRUE, ev) = CBOR.InvalidState), "and leaves a reader that cannot be used")
+END Stacks;
+
+(* Only the depth has a maximum of its own. The others may be the largest INTEGER, and no sum with them may overflow. *)
+PROCEDURE Largest;
+CONST Most = 7FFFFFFFFFFFFFFFH;
+VAR r: CBOR.Reader; check: CBOR.KeyCheck; limits: CBOR.Limits; ev: CBOR.Event; live: Bytes.Range; data: ARRAY 32 OF BYTE; none: ARRAY 1 OF BYTE; stack: ARRAY 100 OF CBOR.Frame;
+    depth: INTEGER; ok: BOOLEAN;
+
+  (* A string that announces so many bytes, after an array of one item. *)
+  PROCEDURE Long(hex: STRING; final: BOOLEAN; root: INTEGER): INTEGER;
+  BEGIN
+    limits.root := root; live.start := 0; live.count := FromHex("81" + hex, data);
+    ASSERT(CBOR.Reset(r, limits) & (CBOR.Next(r, data, live, final, ev) = CBOR.Ready))
+  RETURN CBOR.Next(r, data, live, final, ev)
+  END Long;
+
+BEGIN
+  CBOR.Full(limits); limits.items := Most; limits.root := Most; limits.payload := Most;
+  Check(CBOR.ValidLimits(limits) & CBOR.Reset(r, limits) & CBOR.ResetWithStack(r, stack, limits), "items, payload and root have no maximum");
+  Check(Long("5b7fffffffffffffff", TRUE, Most) = CBOR.TooLarge, "a string and its head over the largest root");
+  Check(Long("5b7ffffffffffffff5", TRUE, Most) = CBOR.Truncated, "the longest string that fits is cut");
+  Check(Long("7b7ffffffffffffff5", FALSE, Most) = CBOR.NeedMore, "or more of it can come");
+  Check(Long("7b7ffffffffffffff6", FALSE, Most) = CBOR.TooLarge, "one byte more does not fit");
+  Check(Long("5bffffffffffffffff", TRUE, Most) = CBOR.TooLarge, "a length that is no INTEGER");
+  Check((Long("4161", TRUE, 3) = CBOR.Ready) & (Long("4161", TRUE, 2) = CBOR.TooLarge) & (Long("4161", TRUE, 1) = CBOR.TooLarge), "a string at the edge of a small root");
+  CBOR.Canonical(limits); ok := TRUE;
+  FOR depth := 1 TO CBOR.MaxDepth DO
+    limits.depth := depth; limits.keys := Most DIV (depth + 1);
+    ok := ok & CBOR.ValidLimits(limits) & (CBOR.KeyScratch(limits) = (depth + 1) * limits.keys) & (CBOR.KeyScratch(limits) > 0) & ~CBOR.ResetKeyed(r, check, none, limits);
+    INC(limits.keys); ok := ok & ~CBOR.ValidLimits(limits) & ~CBOR.ResetKeyed(r, check, none, limits);
+    limits.keys := Most; ok := ok & ~CBOR.ValidLimits(limits) & ~CBOR.ResetKeyed(r, check, none, limits)
+  END;
+  Check(ok, "keys ends where KeyScratch would not be an INTEGER")
+END Largest;
+
+(* The last status of a deterministic map. *)
+PROCEDURE Keyed(hex: STRING): INTEGER;
+VAR r: CBOR.Reader; check: CBOR.KeyCheck; limits: CBOR.Limits; ev: CBOR.Event; live: Bytes.Range; data: ARRAY 64 OF BYTE; keys: ARRAY 2048 OF BYTE; status: INTEGER;
+BEGIN
+  CBOR.Canonical(limits); limits.keys := 16; live.start := 0; live.count := FromHex(hex, data);
+  ASSERT(CBOR.ResetKeyed(r, check, keys, limits));
+  REPEAT status := CBOR.NextKeyed(r, check, keys, data, live, TRUE, ev) UNTIL status # CBOR.Ready
+  RETURN status
+END Keyed;
+
+(* docs/CONTRACT.md, Policies and limits: keys are compared by their bytes. *)
+PROCEDURE Zeros;
+BEGIN
+  Check(Keyed("a2f9000001f9000002") = CBOR.Duplicate, "0.0 twice is Duplicate");
+  Check(Keyed("a2f9000001f9800002") = CBOR.End, "0.0 and -0.0 are not found to be equal");
+  Check(Keyed("a2f97e0001f9fe0002") = CBOR.End, "nor a NaN and the same with its sign set")
+END Zeros;
+
+PROCEDURE main*(): INTEGER;
+VAR input, edited, out: ARRAY 64 OF BYTE; small: ARRAY 4 OF BYTE;
+    n, m, used, status, errorAt, asInt, i, smallUsed: INTEGER; u: UINT64; ev: CBOR.Event;
+    ok: BOOLEAN;
+BEGIN
+  n := FromHex(Input, input); m := FromHex(Edited, edited);
+  status := Decode(input, n, FALSE, out, used, u, errorAt);
+  Check(status = CBOR.End, "fragmented decode ends cleanly");
+  Check(u = U.Max, "field u is the UINT64 maximum");
+  ev.kind := CBOR.Unsigned; ev.arg := u;
+  Check(~CBOR.AsInt(ev, asInt), "AsInt refuses 2^64-1");
+  Check(Same(out, used, input, n), "unchanged re-encoding equals the input");
+  status := Decode(input, n, TRUE, out, used, u, errorAt);
+  Check((status = CBOR.End) & Same(out, used, edited, m), "edited re-encoding equals the oracle bytes");
+  status := Decode(input, n - 1, FALSE, out, used, u, errorAt);
+  Check((status = CBOR.Truncated) & (errorAt = 33), "33-byte variant is Truncated at 33");
+  FOR i := 0 TO 3 DO small[i] := 0A5H END;
+  smallUsed := 0;
+  status := CBOR.WriteUInt64(small, smallUsed, U.Max);
+  ok := (status = CBOR.NoSpace) & (smallUsed = 0);
+  FOR i := 0 TO 3 DO ok := ok & (small[i] = 0A5H) END;
+  Check(ok, "NoSpace leaves a short destination untouched");
+  Stacks; Largest; Zeros;
+  Check(Writers.Run() = 0, "every call that writes, keys in order, and the arrays of a keyed reader");
+  IF failures = 0 THEN ok := C.PrintLine("contract: all checks passed") = 0 END
+  RETURN failures
+END main;
+END Main.

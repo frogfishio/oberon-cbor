@@ -1,0 +1,340 @@
+(*! Do you have a whole CBOR message and want values out of it? Then you need this one. Take CBOR if the data comes in pieces or the
+    program has no heap. *)
+(** A CBOR document as one value: read it by path, walk through it, change it, build it.
+
+    `Parse` takes the bytes and `LoadFile` a file. `GetInt(doc, "users[0].age", age)` and its sisters read by path, and `Next` walks through
+    an array or a map. `SetInt` and `Remove` change a document, and a `Builder` makes a new one. `Format` and `SaveFile` write it, always in
+    the deterministic form. Nothing has to be closed. It needs a heap.
+
+    Every call that gives a status gives Ok, which is 0, or another of the constants here. `Describe` and `Explain` put it in words. *)
+MODULE CBOR.Document;
+(* Built on the event reader of CBOR, which does not import it. *)
+IMPORT C := CBOR, Strings := Text;
+
+CONST
+  (* What module CBOR has too has its name and number from there. The numbers are those of JSON.Document, as far as that has them. *)
+  (** It worked. *)
+  Ok* = 0;
+  (** There is no value at that path. *)
+  Missing* = 1;
+  (** There is a value at that path, but of another kind. *)
+  WrongType* = C.WrongType;
+  (** The path is not written correctly. `Get` says how a path is written. *)
+  InvalidPath* = 3;
+  (** The bytes are not CBOR. *)
+  Syntax* = 4;
+  (** A map has the same key twice, perhaps written in two ways. *)
+  Duplicate* = C.Duplicate;
+  (** A text string is not UTF-8. *)
+  InvalidUTF8* = C.InvalidUTF8;
+  (** The variable cannot hold the number. *)
+  Overflow* = 7;
+  (** The input is over one of the Limits. Input that promises more bytes or items than it has is Syntax, also if the promise is over them. *)
+  TooLarge* = C.TooLarge;
+  (** A limit is below 1, or the position is outside the data. *)
+  InvalidRange* = C.InvalidRange;
+  (** There is not enough memory for the index. *)
+  NoSpace* = C.NoSpace;
+  (** It is CBOR, but not in the deterministic form, and only that was wanted. *)
+  NotDeterministic* = 18;
+  (** There is no such file. *)
+  FileMissing* = 11;
+  (** The file cannot be read. *)
+  CannotRead* = 12;
+  (** The calls do not fit together, such as a value in a map without a key, or nothing was read into a Value. *)
+  InvalidState* = C.InvalidState;
+  (** A number that no tag or simple value can have. *)
+  InvalidValue* = C.InvalidValue;
+  (** The file cannot be written. The old one, if there was one, is as it was. *)
+  CannotWrite* = 17;
+
+  (** The kind of a Value that nothing was read into. *)
+  None* = 0;
+  (** The kind of a map. *)
+  Map* = C.Map;
+  (** The kind of an array. *)
+  Array* = C.Array;
+  (** The kind of a text string. *)
+  String* = C.String;
+  (** The kind of an integer of any size. A bignum, tag 2 or 3 before a byte string, is one too. *)
+  Integer* = 4;
+  (** The kind of a float. 1.0 is a float and never an integer. *)
+  Float* = C.Float;
+  (** The kind of true and false. *)
+  Boolean* = C.Boolean;
+  (** The kind of null. *)
+  Null* = C.Null;
+  (** The kind of a byte string. *)
+  ByteString* = C.ByteString;
+  (** The kind of a tag with the value after it. *)
+  Tagged* = C.Tagged;
+  (** The kind of undefined. *)
+  Undefined* = C.Undefined;
+  (** The kind of a simple value without a name. `GetSimple` gives its number. *)
+  Simple* = C.Simple;
+
+  (* What is wrong, for Explain, if the reader did not say it. *)
+  Nothing = 100;
+  WantsKey = 101; IsWhole = 102; TagAlone = 103; KeyAlone = 104; NoMap = 105; NoOpenMap = 106; NoOpenArray = 107;
+  IsNone = 108; IsEmpty = 109; StillOpen = 110; BadTag = 111; BadSimple = 112;
+  ReadDenied = 120; WriteDenied = 121; IsDirectory = 122; BadName = 123; NoFolder = 124; DiskFull = 125;
+
+  (* A document is its bytes and an index. The index has the strings that came in
+     pieces, now in one. Then, in places of width bytes, HolderSize for each
+     holder: an array, a map, a tag, or a string in pieces. Then the items in the
+     arrays and tags. A map has a key and a value for each entry, in the order of
+     the keys, and then for each entry of the input which of them it is.
+     An item is where it begins in the bytes, or -1 - the number of a holder. *)
+  HolderSize = 6;
+  StartAt = 0; EndAt = 1;        (* In the bytes. *)
+  CountAt = 2;                   (* Items, entries, or bytes. For a tag: 0, or 1 + the zeros in front if it is a bignum. *)
+  ChildrenAt = 3;                (* The first place of its items, or where the string is. *)
+  HolderAt = 4;                  (* The holder it is in, or -1. *)
+  PlaceAt = 5;                   (* 2 * its number there, and 1 more for a key. *)
+
+TYPE
+  (** A document, or any value in it: both are read in the same way. It is a plain value: a copy is independent, stays valid for as
+      long as you keep it, and nothing has to be closed. It keeps the bytes of its whole document in memory. *)
+  Value* = RECORD
+    data, index: BYTES;
+    width, base: INTEGER;        (* Of a place, and where they begin. *)
+    item, kind, holder, place: INTEGER;
+    settled: BOOLEAN             (* The document has the deterministic form, and in no map do the keys have another order for looking up. *)
+  END;
+
+  (** What a document may cost. Start from `Defaults`: in a new Limits all numbers are 0, and that is InvalidRange.
+
+      `bytes`: the size of the input. From 2147483648 on, the index of every document takes about twice the memory.
+      `depth`: how many arrays, maps, tags and strings in pieces may be inside each other.
+      `entries`: how many values and keys of every kind, and pieces of strings, there may be.
+      `deterministic`: accept only the deterministic form, as ParseDeterministic does.
+
+      No limit has a highest value. If you raise them, you take over what they protect: a small hostile message can take much time
+      and memory. *)
+  Limits* = RECORD
+    bytes*, depth*, entries*: INTEGER;
+    deterministic*: BOOLEAN
+  END;
+
+  (** What went wrong, and where. `Explain` makes a sentence of it.
+
+      `code`: the same status as the call gave.
+      `name`: the name of a file, empty for other input.
+      `offset`: where in the input, in bytes from 0. -1 if it is about no place.
+      `path`: the array or map around that place. Empty for the document itself.
+      `key`: for Duplicate, the path that is there twice. If it is inside a key that is itself a map, it is the path in that key.
+      `first`: for Duplicate, where the key was before, in bytes from 0. Otherwise -1.
+      `call`: for a mistake with a Builder, which of your calls it was, from 1. Otherwise 0.
+      `cut`: the input ends in the middle of the value. If more bytes can still come, wait for them and read again. *)
+  Error* = RECORD
+    code*: INTEGER;
+    name*: STRING;
+    offset*: INTEGER;
+    path*, key*: STRING;
+    first*, call*: INTEGER;
+    cut*: BOOLEAN;
+    reason: INTEGER
+  END;
+
+(* ---- Errors ---- *)
+
+(** A status in a few words, for a message: "there is no value at that path". *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    Ok: s := "no error"
+  | Missing: s := "there is no value at that path"
+  | WrongType: s := "the value has another type"
+  | InvalidPath: s := "the path is not written correctly"
+  | Syntax: s := "this is not CBOR"
+  | Duplicate: s := "a key is defined twice"
+  | InvalidUTF8: s := "this is not UTF-8"
+  | Overflow: s := "the number is out of range"
+  | TooLarge: s := "the document is larger than the limits"
+  | InvalidRange: s := "the limits are out of range"
+  | NoSpace: s := "there is not enough memory"
+  | NotDeterministic: s := "this is not the deterministic form"
+  | FileMissing: s := "the file does not exist"
+  | CannotRead: s := "the file cannot be read"
+  | InvalidState: s := "the calls do not fit together"
+  | InvalidValue: s := "no tag or simple value has this number"
+  | CannotWrite: s := "the file cannot be written"
+  ELSE s := "unknown status" END
+RETURN s
+END Describe;
+
+(* Not longer than a message should be. *)
+PROCEDURE Short(s: STRING): STRING;
+CONST Long = 200;   (* LIMITS.md#length-of-a-name *)
+BEGIN IF LEN(s) > Long THEN ASSERT(Strings.Substr(s, 0, Long, s)); s := s + "..." END
+RETURN s
+END Short;
+
+PROCEDURE Reason(err: Error): STRING;
+VAR s: STRING;
+BEGIN
+  CASE err.reason OF
+    Nothing: s := "expected a value, but there is nothing here"
+  | C.Truncated: IF err.cut THEN s := "expected the rest of the value, but the input ends" ELSE s := Describe(err.code) END
+  | C.Malformed: s := "no value begins or ends like this"
+  | C.Trailing: s := "expected nothing more after the value"
+  | C.Unsupported: s := "expected a length: the deterministic form leaves none open"
+  | C.NotMinimal: s := "expected the shortest form of this number, length or tag"
+  | C.OutOfOrder: s := "this key belongs before the one in front of it"
+  | C.Duplicate:
+    s := "the key " + Short(err.key); IF err.first < 0 THEN s := s + " is there twice" ELSE s := s + " is already defined at byte " + Strings.FromInt(err.first) END
+  | C.InvalidUTF8: s := "this text is not UTF-8"
+  | C.TooLarge: s := "the input is larger than the limit"
+  | C.TooMany: s := "there are more values than the limit"
+  | C.TooDeep: s := "this is nested deeper than the limit"
+  | WantsKey: s := "a value in a map needs a key before it"
+  | IsWhole: s := "the document is already complete"
+  | TagAlone: s := "the tag before this has no value"
+  | KeyAlone: s := "the key before this has no value"
+  | NoMap: s := "a key belongs only in a map"
+  | NoOpenMap: s := "there is no map to end here"
+  | NoOpenArray: s := "there is no array to end here"
+  | IsNone: s := "nothing was read into this value"
+  | IsEmpty: s := "nothing was added"
+  | StillOpen: s := "an array or a map is not ended"
+  | BadTag: s := "a tag cannot be below 0"
+  | BadSimple: s := "a simple value is 0 to 19 or 32 to 255"
+  | ReadDenied: s := "no permission to read the file"
+  | WriteDenied: s := "no permission to write the file"
+  | IsDirectory: s := "this is a directory, not a file"
+  | BadName: s := "this is not a valid file name"
+  | NoFolder: s := "the folder does not exist"
+  | DiskFull: s := "there is no space left for the file"
+  ELSE s := Describe(err.code) END
+RETURN s
+END Reason;
+
+(** The error as one sentence, with its place: "byte 7, in users[0]: this text is not UTF-8". It can hold keys of the document, but never a
+    value. Control characters in it are escaped, or a ? in the name of a file, so it can go into a log. *)
+PROCEDURE Explain*(err: Error): STRING;
+VAR s: STRING; i: INTEGER;
+
+  PROCEDURE Add(VAR s: STRING; part: STRING);
+  BEGIN IF LEN(s) > 0 THEN s := s + ", " END; s := s + part
+  END Add;
+
+BEGIN
+  FOR i := 0 TO LEN(err.name) - 1 DO
+    IF IsUnsafe(ORD(err.name[i])) THEN s := s + "?" ELSE s := s + STR(err.name[i]) END
+  END;
+  IF err.offset >= 0 THEN Add(s, "byte " + Strings.FromInt(err.offset)) ELSIF err.call > 0 THEN Add(s, "call " + Strings.FromInt(err.call)) END;
+  IF err.path # "" THEN Add(s, "in " + Short(err.path)) END;
+  IF LEN(s) > 0 THEN s := s + ": " END
+RETURN s + Reason(err)
+END Explain;
+
+(* ---- Parsing ---- *)
+
+(** Set the limits that `Parse` uses: 16777216 bytes, a depth of 100, and 2000000 entries, in any valid form. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN limits.bytes := 16777216; limits.depth := 100; limits.entries := 2000000; limits.deterministic := FALSE   (* LIMITS.md#defaults-of-a-document *)
+END Defaults;
+
+PROCEDURE Refuse(VAR err: Error; code, reason, offset: INTEGER);
+VAR blank: Error;
+BEGIN blank.code := code; blank.reason := reason; blank.offset := offset; blank.first := -1; err := blank
+END Refuse;
+
+PROCEDURE CodeOf(reason: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  CASE reason OF
+    C.Truncated, C.Malformed, C.Trailing: code := Syntax
+  | C.Unsupported, C.NotMinimal, C.OutOfOrder: code := NotDeterministic
+  | C.Duplicate: code := Duplicate
+  | C.InvalidUTF8: code := InvalidUTF8
+  | C.TooLarge, C.TooMany, C.TooDeep: code := TooLarge
+  END
+RETURN code
+END CodeOf;
+
+(* What went wrong in a job, and where. *)
+PROCEDURE Blame(VAR job: Job; VAR err: Error);
+VAR v: Value;
+BEGIN
+  IF ~job.done THEN Refuse(err, NoSpace, C.Ok, -1)
+  ELSE
+    Refuse(err, CodeOf(job.reason), job.reason, job.origin + job.failed); err.cut := job.reason = C.Truncated;
+    IF (job.failed = 0) & (job.origin = LEN(job.source)) THEN err.reason := Nothing END;
+    IF job.holding >= 0 THEN
+      v.data := job.source; IF job.origin > 0 THEN v.data := Slice(job.source, job.origin, job.window) END;
+      v.index := job.index; v.width := job.map.width; v.base := job.map.base; v.holder := -1;
+      GoToHolder(v, job.holding); err.path := Path(v);
+      IF job.twice >= 0 THEN GoTo(v, ItemAt(v, job.twice, 2 * job.second + 1), job.twice, 2 * job.second); err.key := Path(v); err.first := job.origin + job.first END
+    END
+  END
+END Blame;
+
+(* doc changes only on Ok. err is always set anew. *)
+PROCEDURE Read(VAR job: Job; VAR doc: Value; VAR err: Error): INTEGER;
+VAR v: Value;
+BEGIN
+  Refuse(err, Ok, C.Ok, -1);
+  IF (job.limits.bytes < 1) OR (job.limits.depth < 1) OR (job.limits.entries < 1) THEN Refuse(err, InvalidRange, C.Ok, -1)
+  ELSIF job.alone & (LEN(job.source) > job.limits.bytes) THEN Refuse(err, TooLarge, C.TooLarge, -1)
+  ELSE
+    job.strict := job.limits.deterministic; job.map.folded := TRUE; Run(job);
+    IF ~job.done OR (job.failed >= 0) THEN Blame(job, err)
+    ELSE
+      v.data := job.source; v.index := job.index; v.width := job.map.width; v.base := job.map.base; v.holder := -1; v.settled := (job.strict OR job.known) & ~job.mixed;
+      IF ~job.alone THEN v.data := Slice(job.source, job.origin, job.size) END;
+      GoTo(v, job.root, -1, 0); doc := v
+    END
+  END
+RETURN err.code
+END Read;
+
+(** Read one document as `Parse` does, but with your own limits. InvalidRange if one of them is below 1.
+    `doc` changes only on Ok. `err` is always set. *)
+PROCEDURE ParseWithin*(data: BYTES; limits: Limits; VAR doc: Value; VAR err: Error): INTEGER;
+VAR job: Job;
+BEGIN job.source := data; job.limits := limits; job.alone := TRUE
+RETURN Read(job, doc, err)
+END ParseWithin;
+
+(** Read one document in any valid form, with the limits of `Defaults`. It is refused if a key is there twice, if bytes follow after the
+    value, or if a text is not UTF-8.
+    `doc` changes only on Ok. `err` is always set. *)
+PROCEDURE Parse*(data: BYTES; VAR doc: Value; VAR err: Error): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ParseWithin(data, limits, doc, err)
+END Parse;
+
+(** Read one document only if it is in the deterministic form of RFC 8949, 4.2.1: the shortest form of everything, no length left open,
+    the keys in the order of their bytes. Otherwise NotDeterministic. The limits are those of `Defaults`.
+    `doc` changes only on Ok. `err` is always set. *)
+PROCEDURE ParseDeterministic*(data: BYTES; VAR doc: Value; VAR err: Error): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits); limits.deterministic := TRUE
+RETURN ParseWithin(data, limits, doc, err)
+END ParseDeterministic;
+
+(** Read as `ParseNext` does, but with your own limits. They hold for each value, not for the whole sequence. *)
+PROCEDURE ParseNextWithin*(data: BYTES; limits: Limits; VAR at: INTEGER; VAR doc: Value; VAR err: Error): INTEGER;
+VAR job: Job; status: INTEGER;
+BEGIN
+  IF (at < 0) OR (at > LEN(data)) THEN Refuse(err, InvalidRange, C.Ok, -1); status := InvalidRange
+  ELSE
+    job.source := data; job.origin := at; job.limits := limits; status := Read(job, doc, err);
+    IF status = Ok THEN INC(at, job.size) END
+  END
+RETURN status
+END ParseNextWithin;
+
+(** Read the value that begins at `data[at]`, and set `at` to where it ends: for a sequence of values, RFC 8742. Call it while `at` is less
+    than LEN(data). The limits of `Defaults` hold for each value.
+    `at` and `doc` change only on Ok. `err` is always set, and err.offset counts from the start of `data`. Offset(doc) counts from the
+    start of this value. *)
+PROCEDURE ParseNext*(data: BYTES; VAR at: INTEGER; VAR doc: Value; VAR err: Error): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN ParseNextWithin(data, limits, at, doc, err)
+END ParseNext;
+END CBOR.Document.

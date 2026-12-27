@@ -1,0 +1,35 @@
+MODULE Lines;
+(* A line of text that grows, for the oracle. *)
+
+CONST Size* = 2097152;
+
+TYPE Line* = RECORD n*: INTEGER; at*: ARRAY Size OF BYTE END;
+
+PROCEDURE Byte*(VAR l: Line; b: INTEGER);
+BEGIN l.at[l.n] := b; INC(l.n)
+END Byte;
+
+(* ASCII only. *)
+PROCEDURE Say*(VAR l: Line; s: STRING);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(s) - 1 DO Byte(l, ORD(s[i])) END
+END Say;
+
+(* The 64 bits of n as a number without sign. *)
+PROCEDURE Unsigned*(VAR l: Line; n: INTEGER);
+VAR half, tens: INTEGER;
+BEGIN
+  half := ORD(BITS(ASR(n, 1)) * {0 .. 62}); tens := half DIV 5;
+  IF tens > 0 THEN Unsigned(l, tens) END; Byte(l, 48 + 2 * (half MOD 5) + ORD(ODD(n)))
+END Unsigned;
+
+PROCEDURE Hex*(VAR l: Line; b: INTEGER);
+CONST Digits = "0123456789abcdef";
+BEGIN Byte(l, ORD(Digits[b DIV 16])); Byte(l, ORD(Digits[b MOD 16]))
+END Hex;
+
+PROCEDURE HexAll*(VAR l: Line; data: BYTES; from, to: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := from TO to - 1 DO Hex(l, data[i]) END
+END HexAll;
+END Lines.

@@ -1,0 +1,10 @@
+[package]
+name = "cbor-bench-summary"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Checks and summarises the lines of a benchmark client."
+files = ["src/**"]
+
+[dependencies]
+"@oberon/stdlib" = "=1.0.0"

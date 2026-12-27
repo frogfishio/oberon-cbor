@@ -1,0 +1,422 @@
+MODULE CBOR.Document;
+(* Building a document.
+   A Builder does not know how many items will follow, and the keys of a map can
+   come in any order. So it writes every array and map with an open length, and
+   Finish reads that and writes the deterministic form. What the reader finds
+   there, a key that is there twice, is what a user did.
+   Whether the calls fit together is known at each call, so the first mistake is
+   kept with its number. *)
+IMPORT C := CBOR, U := Bits.U64, SYSTEM;
+
+CONST
+  Levels = 4096; Half = 2048;                (* Open arrays and maps in the record, and how many go to older at once. *)   (* LIMITS.md#levels-of-a-builder *)
+  Word = 64;                                 (* In a SET. *)   (* LIMITS.md#fixed-by-the-standard *)
+  (* What may come next. *)
+  AtRoot = 0; AtEnd = 1; AtItem = 2; AtKey = 3; AtValue = 4;
+
+TYPE
+  (** What builds a document, call by call. A new Builder is ready to use, and nothing has to be closed. It is a plain value: a copy goes
+      on by itself.
+
+      In a map use `PutInt`, `PutText` and so on for a text key and its value, or `AddKey` or `AddLabel` and then one value. In an array
+      use `AddInt`, `AddText` and so on. `BeginMap` and `EndMap` stand around a map, `BeginArray` and `EndArray` around an array.
+
+      These calls give no status. The Builder keeps the first mistake and ignores every call after it. `Finish` names it, with the
+      number of the call. There is no limit on size or depth but the memory. As with every STRING, the program stops if there is none. *)
+  Builder* = RECORD
+    done: BYTES; block: ARRAY 512 OF BYTE; used: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+    next: INTEGER;                           (* What may come next, *)
+    tagged: BOOLEAN;                         (* and it belongs to a tag. *)
+    level, below: INTEGER;                   (* So many are open, and so many of them are in older. *)
+    maps: ARRAY Levels DIV Word OF SET;      (* Which of the others are maps. *)
+    older: BYTES;                            (* The same, one bit each. What is after below is of no use any more. *)
+    calls: INTEGER;
+    failed, reason, call: INTEGER            (* The first mistake. *)
+  END;
+
+(* ---- The bytes ---- *)
+
+PROCEDURE Flush(VAR b: Builder);
+BEGIN IF b.used > 0 THEN b.done := Take(b.done) + Frozen(b.block, b.used); b.used := 0 END
+END Flush;
+
+PROCEDURE Emit(VAR b: Builder; x: INTEGER);
+BEGIN IF b.used = LEN(b.block) THEN Flush(b) END; b.block[b.used] := x; INC(b.used)
+END Emit;
+
+PROCEDURE EmitBytes(VAR b: Builder; data: BYTES);
+CONST Short = 64;
+VAR i, count: INTEGER;
+BEGIN
+  count := LEN(data);
+  IF count <= Short THEN FOR i := 0 TO count - 1 DO Emit(b, data[i]) END ELSE Flush(b); b.done := Take(b.done) + data END
+END EmitBytes;
+
+PROCEDURE EmitFirst(VAR b: Builder; h: Head);
+VAR i, size: INTEGER;
+BEGIN
+  Emit(b, h.first); size := 0; IF h.first MOD 32 >= 24 THEN size := LSL(1, h.first MOD 32 - 24) END;   (* LIMITS.md#fixed-by-the-standard *)
+  FOR i := size - 1 TO 0 BY -1 DO Emit(b, ASR(h.arg, 8 * i) MOD 256) END
+END EmitFirst;
+
+(* arg is 64 bits without a sign. *)
+PROCEDURE EmitHead(VAR b: Builder; major, arg: INTEGER);
+VAR h: Head;
+BEGIN SetHead(h, major, arg); EmitFirst(b, h)
+END EmitHead;
+
+(* All that was written so far. *)
+PROCEDURE Loose(b: Builder): BYTES;
+VAR s: BYTES;
+BEGIN s := b.done; IF b.used > 0 THEN s := s + Frozen(b.block, b.used) END
+RETURN s
+END Loose;
+
+(* ---- What is open ---- *)
+
+PROCEDURE Open(VAR b: Builder; map: BOOLEAN);
+VAR i: INTEGER; part: ARRAY Half DIV 8 OF BYTE;   (* LIMITS.md#levels-of-a-builder *)
+BEGIN
+  IF b.level - b.below = Levels THEN
+    FOR i := 0 TO Half DIV Word - 1 DO PutPlace(part, 8 * i, 8, ORD(b.maps[i])); b.maps[i] := b.maps[Half DIV Word + i] END;   (* LIMITS.md#levels-of-a-builder *)
+    b.older := Slice(b.older, 0, b.below DIV 8) + BYTES(part); INC(b.below, Half)
+  END;
+  i := b.level - b.below;
+  IF map THEN INCL(b.maps[i DIV Word], i MOD Word) ELSE EXCL(b.maps[i DIV Word], i MOD Word) END;
+  INC(b.level)
+END Open;
+
+PROCEDURE InMap(b: Builder): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := b.level - b.below - 1
+RETURN (i >= 0) & (i MOD Word IN b.maps[i DIV Word])
+END InMap;
+
+PROCEDURE Shut(VAR b: Builder);
+VAR i, k, x: INTEGER;
+BEGIN
+  DEC(b.level);
+  IF (b.level = b.below) & (b.below > 0) THEN
+    DEC(b.below, Half);
+    FOR i := 0 TO Half DIV Word - 1 DO
+      x := 0; FOR k := 7 TO 0 BY -1 DO x := LSL(x, 8) + b.older[b.below DIV 8 + 8 * i + k] END; b.maps[i] := BITS(x)
+    END
+  END
+END Shut;
+
+(* ---- Whether the calls fit together ---- *)
+
+PROCEDURE Mistake(VAR b: Builder; code, reason: INTEGER);
+BEGIN IF b.failed = Ok THEN b.failed := code; b.reason := reason; b.call := b.calls END
+END Mistake;
+
+(* A value may come here. *)
+PROCEDURE Fits(VAR b: Builder): BOOLEAN;
+BEGIN
+  IF b.next = AtKey THEN Mistake(b, InvalidState, WantsKey) ELSIF b.next = AtEnd THEN Mistake(b, InvalidState, IsWhole) END
+RETURN b.failed = Ok
+END Fits;
+
+(* One more value is complete. *)
+PROCEDURE Ended(VAR b: Builder);
+BEGIN b.tagged := FALSE; IF b.next = AtRoot THEN b.next := AtEnd ELSIF b.next = AtValue THEN b.next := AtKey END
+END Ended;
+
+(* What is missing where something may not end. *)
+PROCEDURE Lacks(VAR b: Builder): BOOLEAN;
+BEGIN
+  IF b.tagged THEN Mistake(b, InvalidState, TagAlone) ELSIF b.next = AtValue THEN Mistake(b, InvalidState, KeyAlone) END
+RETURN b.failed # Ok
+END Lacks;
+
+PROCEDURE KeyFits(VAR b: Builder): BOOLEAN;
+BEGIN
+  IF ~Lacks(b) THEN
+    IF b.next = AtEnd THEN Mistake(b, InvalidState, IsWhole) ELSIF b.next # AtKey THEN Mistake(b, InvalidState, NoMap) ELSE b.next := AtValue END
+  END
+RETURN b.failed = Ok
+END KeyFits;
+
+PROCEDURE Begin1(VAR b: Builder; map: BOOLEAN);
+BEGIN
+  INC(b.calls);
+  IF Fits(b) THEN
+    b.tagged := FALSE; Open(b, map); IF map THEN Emit(b, 191); b.next := AtKey ELSE Emit(b, 159); b.next := AtItem END
+  END
+END Begin1;
+
+PROCEDURE End1(VAR b: Builder; map: BOOLEAN);
+BEGIN
+  INC(b.calls);
+  IF (b.level = 0) OR (InMap(b) # map) THEN IF map THEN Mistake(b, InvalidState, NoOpenMap) ELSE Mistake(b, InvalidState, NoOpenArray) END END;
+  IF ~Lacks(b) THEN
+    Emit(b, 255); Shut(b);
+    IF b.level = 0 THEN b.next := AtEnd ELSIF InMap(b) THEN b.next := AtKey ELSE b.next := AtItem END
+  END
+END End1;
+
+(* ---- Values, without counting the call ---- *)
+
+PROCEDURE Text1(VAR b: Builder; x: STRING);
+VAR s: BYTES;
+BEGIN s := Encoded(x); EmitHead(b, 3, LEN(s)); EmitBytes(b, s)
+END Text1;
+
+PROCEDURE Int1(VAR b: Builder; x: INTEGER);
+BEGIN IF x < 0 THEN EmitHead(b, 1, -1 - x) ELSE EmitHead(b, 0, x) END
+END Int1;
+
+PROCEDURE Key1(VAR b: Builder; key: STRING);
+BEGIN INC(b.calls); IF KeyFits(b) THEN Text1(b, key) END
+END Key1;
+
+PROCEDURE PutBool1(VAR b: Builder; x: BOOLEAN);
+BEGIN IF Fits(b) THEN Emit(b, 244 + ORD(x)); Ended(b) END
+END PutBool1;
+
+PROCEDURE PutInt1(VAR b: Builder; x: INTEGER);
+BEGIN IF Fits(b) THEN Int1(b, x); Ended(b) END
+END PutInt1;
+
+PROCEDURE PutReal1(VAR b: Builder; x: REAL);
+VAR i, bits: INTEGER;
+BEGIN
+  IF Fits(b) THEN bits := U.ToWord(SYSTEM.VAL(UINT64, x)); Emit(b, 251); FOR i := 7 TO 0 BY -1 DO Emit(b, ASR(bits, 8 * i) MOD 256) END; Ended(b) END
+END PutReal1;
+
+PROCEDURE PutText1(VAR b: Builder; x: STRING);
+BEGIN IF Fits(b) THEN Text1(b, x); Ended(b) END
+END PutText1;
+
+PROCEDURE PutBytes1(VAR b: Builder; x: BYTES);
+BEGIN IF Fits(b) THEN EmitHead(b, 2, LEN(x)); EmitBytes(b, x); Ended(b) END
+END PutBytes1;
+
+PROCEDURE PutNull1(VAR b: Builder);
+BEGIN IF Fits(b) THEN Emit(b, 246); Ended(b) END
+END PutNull1;
+
+PROCEDURE PutValue1(VAR b: Builder; v: Value);
+BEGIN
+  IF v.kind = None THEN Mistake(b, InvalidState, IsNone) END;
+  IF Fits(b) THEN EmitBytes(b, SourceOf(v)); Ended(b) END
+END PutValue1;
+
+(* ---- The calls ---- *)
+
+(** Forget everything and start again. A new Builder does not need it. *)
+PROCEDURE Reset*(VAR b: Builder);
+VAR blank: Builder;
+BEGIN b := blank
+END Reset;
+
+(** Begin an array. What you add until `EndArray` goes into it. *)
+PROCEDURE BeginArray*(VAR b: Builder);
+BEGIN Begin1(b, FALSE)
+END BeginArray;
+
+(** End the array that began last. *)
+PROCEDURE EndArray*(VAR b: Builder);
+BEGIN End1(b, FALSE)
+END EndArray;
+
+(** Begin a map. Until `EndMap`, each value needs a key before it. The keys can come in any order. A key that is there twice is found by
+    `Finish`. *)
+PROCEDURE BeginMap*(VAR b: Builder);
+BEGIN Begin1(b, TRUE)
+END BeginMap;
+
+(** End the map that began last. *)
+PROCEDURE EndMap*(VAR b: Builder);
+BEGIN End1(b, TRUE)
+END EndMap;
+
+(** A text key in a map. The next value belongs to it. Two keys without a value between them are a mistake, and so is a value in a map
+    without a key: the Builder does not guess, and ignores the AddKey that follows. *)
+PROCEDURE AddKey*(VAR b: Builder; key: STRING);
+BEGIN Key1(b, key)
+END AddKey;
+
+(** An integer key in a map: AddLabel(b, 3) is the key that a path has as {3}. The next value belongs to it. *)
+PROCEDURE AddLabel*(VAR b: Builder; key: INTEGER);
+BEGIN INC(b.calls); IF KeyFits(b) THEN Int1(b, key) END
+END AddLabel;
+
+(** A key of any kind in a map, from a value of a document. The next value belongs to it. *)
+PROCEDURE AddKeyValue*(VAR b: Builder; key: Value);
+BEGIN
+  INC(b.calls); IF key.kind = None THEN Mistake(b, InvalidState, IsNone) END;
+  IF KeyFits(b) THEN EmitBytes(b, SourceOf(key)) END
+END AddKeyValue;
+
+(** A tag. The next value, array or map belongs to it. InvalidValue for a number below 0. A tag
+    over the largest INTEGER can only come with `AddValue`. *)
+PROCEDURE AddTag*(VAR b: Builder; tag: INTEGER);
+BEGIN
+  INC(b.calls);
+  IF Fits(b) THEN IF tag < 0 THEN Mistake(b, InvalidValue, BadTag) ELSE EmitHead(b, 6, tag); b.tagged := TRUE END END
+END AddTag;
+
+(** An integer, in an array, after a key, or as the whole document. *)
+PROCEDURE AddInt*(VAR b: Builder; x: INTEGER);
+BEGIN INC(b.calls); PutInt1(b, x)
+END AddInt;
+
+(** An integer of any size, as `GetBig` gives it: its value without the sign, the highest byte first. Zeros in front are allowed. *)
+PROCEDURE AddBig*(VAR b: Builder; negative: BOOLEAN; magnitude: BYTES);
+VAR i, last: INTEGER;
+BEGIN
+  INC(b.calls);
+  IF Fits(b) THEN
+    last := LEN(magnitude) - 1; WHILE (last >= 0) & (magnitude[last] = 0) DO DEC(last) END;
+    IF last < 0 THEN Emit(b, 0)
+    ELSIF ~negative THEN Emit(b, 194); EmitHead(b, 2, LEN(magnitude)); EmitBytes(b, magnitude)
+    ELSE                                     (* what is written stands for -1 - n *)
+      Emit(b, 195); EmitHead(b, 2, LEN(magnitude)); EmitBytes(b, Slice(magnitude, 0, last)); Emit(b, magnitude[last] - 1);
+      FOR i := last + 2 TO LEN(magnitude) DO Emit(b, 255) END
+    END;
+    Ended(b)
+  END
+END AddBig;
+
+(** A float, bit for bit, also NaN and infinity. It is written in the shortest form that holds it exactly. AddReal(b, 1.0) is the float 1.0
+    and not the integer 1. *)
+PROCEDURE AddReal*(VAR b: Builder; x: REAL);
+BEGIN INC(b.calls); PutReal1(b, x)
+END AddReal;
+
+(** True or false. *)
+PROCEDURE AddBool*(VAR b: Builder; x: BOOLEAN);
+BEGIN INC(b.calls); PutBool1(b, x)
+END AddBool;
+
+(** A text. In a map, a key is `AddKey`. *)
+PROCEDURE AddText*(VAR b: Builder; x: STRING);
+BEGIN INC(b.calls); PutText1(b, x)
+END AddText;
+
+(** A byte string. Use it also for a part that must keep its exact bytes, for example one that is signed: CBOR inside a byte string is not
+    rewritten. *)
+PROCEDURE AddBytes*(VAR b: Builder; x: BYTES);
+BEGIN INC(b.calls); PutBytes1(b, x)
+END AddBytes;
+
+(** Null. *)
+PROCEDURE AddNull*(VAR b: Builder);
+BEGIN INC(b.calls); PutNull1(b)
+END AddNull;
+
+(** Undefined, which is another value than null. *)
+PROCEDURE AddUndefined*(VAR b: Builder);
+BEGIN INC(b.calls); IF Fits(b) THEN Emit(b, 247); Ended(b) END
+END AddUndefined;
+
+(** A simple value without a name. InvalidValue for a number that is not in 0 to 19 or 32 to 255. *)
+PROCEDURE AddSimple*(VAR b: Builder; x: INTEGER);
+BEGIN
+  INC(b.calls);
+  IF Fits(b) THEN
+    IF (x < 0) OR (x > 255) OR (x >= 20) & (x < 32) THEN Mistake(b, InvalidValue, BadSimple) ELSE EmitHead(b, 7, x); Ended(b) END   (* LIMITS.md#fixed-by-the-standard *)
+  END
+END AddSimple;
+
+(** A value of a document, with all that is in it. InvalidState for a Value that nothing was read into. *)
+PROCEDURE AddValue*(VAR b: Builder; v: Value);
+BEGIN INC(b.calls); PutValue1(b, v)
+END AddValue;
+
+(** A text key and an integer: one call for AddKey and AddInt. *)
+PROCEDURE PutInt*(VAR b: Builder; key: STRING; x: INTEGER);
+BEGIN Key1(b, key); PutInt1(b, x)
+END PutInt;
+
+(** A text key and a float. *)
+PROCEDURE PutReal*(VAR b: Builder; key: STRING; x: REAL);
+BEGIN Key1(b, key); PutReal1(b, x)
+END PutReal;
+
+(** A text key and true or false. *)
+PROCEDURE PutBool*(VAR b: Builder; key: STRING; x: BOOLEAN);
+BEGIN Key1(b, key); PutBool1(b, x)
+END PutBool;
+
+(** A text key and a text. *)
+PROCEDURE PutText*(VAR b: Builder; key, x: STRING);
+BEGIN Key1(b, key); PutText1(b, x)
+END PutText;
+
+(** A text key and a byte string. *)
+PROCEDURE PutBytes*(VAR b: Builder; key: STRING; x: BYTES);
+BEGIN Key1(b, key); PutBytes1(b, x)
+END PutBytes;
+
+(** A text key and null. *)
+PROCEDURE PutNull*(VAR b: Builder; key: STRING);
+BEGIN Key1(b, key); PutNull1(b)
+END PutNull;
+
+(** A text key and a value of a document, with all that is in it. *)
+PROCEDURE PutValue*(VAR b: Builder; key: STRING; v: Value);
+BEGIN Key1(b, key); PutValue1(b, v)
+END PutValue;
+
+(* ---- The end ---- *)
+
+(* Limits that this document cannot reach. *)
+PROCEDURE NoLimits(data: BYTES; VAR limits: Limits);
+BEGIN Defaults(limits); limits.bytes := LEN(data); limits.depth := LEN(data); limits.entries := LEN(data)
+END NoLimits;
+
+(* The deterministic bytes of a source that is valid, but for a key that is there twice. *)
+PROCEDURE Rewrite(source: BYTES; VAR data: BYTES; VAR err: Error): INTEGER;
+VAR job: Job;
+BEGIN
+  Refuse(err, Ok, C.Ok, -1);
+  job.source := source; job.alone := TRUE; job.map.folded := TRUE; job.writing := TRUE; NoLimits(source, job.limits);
+  Run(job);
+  IF ~job.done OR (job.failed >= 0) THEN Blame(job, err); err.offset := -1; err.first := -1
+  ELSIF job.odd THEN data := Normal(source, FALSE)          (* the order of writing is another than that of looking up *)
+  ELSE data := job.out END
+RETURN err.code
+END Rewrite;
+
+(** The bytes of the document, in the deterministic form of RFC 8949, 4.2.1, whatever the order of your calls was. The Builder is empty
+    afterwards, also after a failure.
+
+    InvalidState or InvalidValue for the first mistake: err.call is the number of the call, counted from 1, with this Finish as the
+    last one, and err.path the array or map where it was. Duplicate for a key that is there twice in a map that was ended: err.key is its path.
+    `data` changes only on Ok. `err` is always set. *)
+PROCEDURE Finish*(VAR b: Builder; VAR data: BYTES; VAR err: Error): INTEGER;
+VAR source: BYTES; v: Value; e: Error; limits: Limits; status: INTEGER;
+BEGIN
+  INC(b.calls); source := Loose(b);
+  IF (b.failed = Ok) & ~Lacks(b) THEN
+    IF b.next = AtRoot THEN Mistake(b, InvalidState, IsEmpty) ELSIF b.next # AtEnd THEN Mistake(b, InvalidState, StillOpen) END
+  END;
+  IF b.failed = Ok THEN status := Rewrite(source, data, err)
+  ELSE
+    Refuse(err, b.failed, b.reason, -1); err.call := b.call;
+    IF LEN(source) > 0 THEN                  (* it ends where the mistake is, so the reader says where that is *)
+      NoLimits(source, limits); status := ParseWithin(source, limits, v, e);
+      IF status = Duplicate THEN err := e; err.offset := -1; err.first := -1; err.cut := FALSE ELSE err.path := e.path END
+    END;
+    status := err.code
+  END;
+  Reset(b)
+RETURN status
+END Finish;
+
+(* data is deterministic, and without a key that is there twice. *)
+PROCEDURE Adopt(data: BYTES; VAR doc: Value; VAR err: Error): INTEGER;
+VAR job: Job;
+BEGIN job.source := data; job.alone := TRUE; job.known := TRUE; NoLimits(data, job.limits)
+RETURN Read(job, doc, err)
+END Adopt;
+
+(** The same as a Value, to read, to change, or for `SaveFile`. `doc` changes only on Ok. *)
+PROCEDURE FinishValue*(VAR b: Builder; VAR doc: Value; VAR err: Error): INTEGER;
+VAR data: BYTES; status: INTEGER;
+BEGIN status := Finish(b, data, err); IF status = Ok THEN status := Adopt(data, doc, err) END
+RETURN status
+END FinishValue;
+END CBOR.Document.

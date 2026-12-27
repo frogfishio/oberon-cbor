@@ -1,0 +1,14 @@
+[package]
+name = "@oberon/cbor"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Read, change and build CBOR (RFC 8949) documents and sequences (RFC 8742), or read and write CBOR event by event without a heap."
+keywords = ["oberon", "oberon-07z", "cbor", "rfc8949", "rfc8742", "serialization", "parser", "deterministic", "binary"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/stdlib" = "=1.0.0"

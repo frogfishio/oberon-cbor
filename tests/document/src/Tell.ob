@@ -1,0 +1,26 @@
+MODULE Tell;
+(* What failed, and how far the test is. *)
+IMPORT C := IO.Console, Text;
+
+VAR failures: INTEGER;
+
+PROCEDURE ToHex*(b: BYTES): STRING;
+VAR s: STRING; i: INTEGER;
+BEGIN FOR i := 0 TO LEN(b) - 1 DO IF b[i] < 16 THEN s := s + "0" END; s := s + Text.FromIntBase(b[i], 16) END
+RETURN s
+END ToHex;
+
+(* Only the first few failures are told. *)
+PROCEDURE Check*(ok: BOOLEAN; what: STRING; input: BYTES);
+BEGIN
+  IF ~ok THEN INC(failures); IF failures < 20 THEN ASSERT(C.PrintLine("FAIL " + what + ": " + ToHex(input)) = 0) END END
+END Check;
+
+PROCEDURE Told*(what: STRING);
+BEGIN ASSERT(C.PrintLine(what + ", failures so far: " + Text.FromInt(failures)) = 0)
+END Told;
+
+PROCEDURE Failures*(): INTEGER;
+RETURN failures
+END Failures;
+END Tell.

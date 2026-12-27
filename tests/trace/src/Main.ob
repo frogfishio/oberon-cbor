@@ -1,0 +1,452 @@
+MODULE Main;
+(* Compares the library with the second reader in Model on the inputs of Cases:
+     trace            compare; the last line is "1689 cases, 0 failures"
+     trace wrong      the same with one expectation spoiled, which must be the one failure
+     trace cases      print the policies and inputs
+     trace corpus     write the corpus of the benchmarks
+   For each case the library gives a line of seven columns with tabs between them, and Show another:
+   trace       event tokens and final status: u and n numbers, b and t strings, a and m arrays and maps,
+               g tags, s simple values, f floats, x a break, and . or !Status@offset
+   truncations k:Status@offset for every prefix k < n, or "-" when n > 256
+   splits      "ok" when every two-part split with compaction gives the
+               same trace, else "split<k>"; "-" when n > 256
+   reencode    hex of every delivered event re-encoded with WriteEvent, or "-"
+               unless the trace ends with End
+   atomic      "ok" when every re-encoded event refuses every shorter
+               destination with NoSpace and leaves it untouched; "-" when n > 256
+   diag        Diag.Render of the whole input, or !Status@offset
+   layout      offset+size:wW:dD:cC[:r] per event, then =Offset/Depth
+               (docs/CONTRACT.md); splits compare it too
+   Model, Show, Items and Cases share nothing with the library. *)
+IMPORT CBOR, Diag := CBOR.Diag, Bytes, Buf, U := Bits.U64, C := IO.Console, IO, Fmt := IO.Fmt,
+       N := Text.Unsigned, P := Text.Parse, Process, Text,
+       I := Items, K := Cases, L := Lines, Model, Show;
+
+CONST
+  DataCap = 2097152; OutCap = 8388608; Small = 256;
+  KeysCap = 1048576;  (* key scratch: the readers here run one at a time *)
+
+VAR
+  data, scratch, enc: ARRAY DataCap OF BYTE;
+  out: ARRAY OutCap OF BYTE;
+  used: INTEGER;
+  whole: ARRAY OutCap DIV 8 OF BYTE; wholeUsed: INTEGER;
+  part: ARRAY OutCap DIV 8 OF BYTE; partUsed: INTEGER;
+  layWhole: ARRAY OutCap DIV 4 OF BYTE; layWholeUsed: INTEGER;
+  layPart: ARRAY OutCap DIV 4 OF BYTE; layPartUsed: INTEGER;
+  keys: ARRAY KeysCap OF BYTE; kc: CBOR.KeyCheck; stack: ARRAY CBOR.MaxDepth OF CBOR.Frame;
+  line, text: L.Line;                             (* the expected line; the case for the library *)
+
+(* ASCII labels only. STRING literals because Oberon-07z has no byte
+   literal form; this runner is built with the heap. *)
+PROCEDURE Put(VAR dst: ARRAY OF BYTE; VAR n: INTEGER; s: STRING);
+VAR i: INTEGER; ok: BOOLEAN;
+BEGIN
+  FOR i := 0 TO LEN(s) - 1 DO ok := Buf.AppendByte(dst, n, ORD(s[i])); ASSERT(ok) END
+END Put;
+
+PROCEDURE PutByte(VAR dst: ARRAY OF BYTE; VAR n: INTEGER; b: INTEGER);
+VAR ok: BOOLEAN;
+BEGIN ok := Buf.AppendByte(dst, n, b); ASSERT(ok) END PutByte;
+
+PROCEDURE PutInt(VAR dst: ARRAY OF BYTE; VAR n: INTEGER; v: INTEGER);
+VAR digits: ARRAY 24 OF BYTE; k: INTEGER; ok: BOOLEAN; r: Bytes.Range;
+BEGIN
+  k := Fmt.Decimal(digits, v); ASSERT(k > 0);
+  r.start := 0; r.count := k; ok := Buf.AppendRange(dst, n, digits, r); ASSERT(ok)
+END PutInt;
+
+PROCEDURE PutUInt(VAR dst: ARRAY OF BYTE; VAR n: INTEGER; v: UINT64);
+VAR digits: ARRAY 24 OF BYTE; k: INTEGER; ok: BOOLEAN; r: Bytes.Range;
+BEGIN
+  k := N.FormatBytes(digits, v, 10); ASSERT(k > 0);
+  r.start := 0; r.count := k; ok := Buf.AppendRange(dst, n, digits, r); ASSERT(ok)
+END PutUInt;
+
+PROCEDURE PutHex(VAR dst: ARRAY OF BYTE; VAR n: INTEGER; src: ARRAY OF BYTE; start, count: INTEGER);
+VAR i: INTEGER; hi, lo: BYTE;
+BEGIN
+  FOR i := start TO start + count - 1 DO
+    Fmt.HexByte(src[i], hi, lo); PutByte(dst, n, hi); PutByte(dst, n, lo)
+  END
+END PutHex;
+
+(* Lower-case hex of an unsigned value, zero-padded to digits. *)
+PROCEDURE PutHexWord(VAR dst: ARRAY OF BYTE; VAR n: INTEGER; v: UINT64; digits: INTEGER);
+VAR w, i: INTEGER; b: ARRAY 8 OF BYTE;
+BEGIN
+  w := U.ToWord(v);
+  FOR i := 7 TO 0 BY -1 DO b[i] := w MOD 256; w := ASR(w, 8) END;
+  PutHex(dst, n, b, 8 - digits DIV 2, digits DIV 2)
+END PutHexWord;
+
+PROCEDURE PutStatus(VAR dst: ARRAY OF BYTE; VAR n: INTEGER; s: INTEGER);
+BEGIN
+  CASE s OF
+    CBOR.End: Put(dst, n, "End") | CBOR.NeedMore: Put(dst, n, "NeedMore")
+  | CBOR.Truncated: Put(dst, n, "Truncated") | CBOR.Malformed: Put(dst, n, "Malformed")
+  | CBOR.Unsupported: Put(dst, n, "Unsupported") | CBOR.TooLarge: Put(dst, n, "TooLarge")
+  | CBOR.TooDeep: Put(dst, n, "TooDeep") | CBOR.TooMany: Put(dst, n, "TooMany")
+  | CBOR.InvalidUTF8: Put(dst, n, "InvalidUTF8") | CBOR.NotMinimal: Put(dst, n, "NotMinimal")
+  | CBOR.OutOfOrder: Put(dst, n, "OutOfOrder") | CBOR.Duplicate: Put(dst, n, "Duplicate")
+  | CBOR.Trailing: Put(dst, n, "Trailing")
+  ELSE Put(dst, n, "Status"); PutInt(dst, n, s)
+  END
+END PutStatus;
+
+PROCEDURE PutEvent(VAR dst: ARRAY OF BYTE; VAR n: INTEGER; src: ARRAY OF BYTE; ev: CBOR.Event);
+BEGIN
+  CASE ev.kind OF
+    CBOR.Unsigned: Put(dst, n, "u"); PutUInt(dst, n, ev.arg)
+  | CBOR.Negative: Put(dst, n, "n"); PutUInt(dst, n, ev.arg)
+  | CBOR.ByteString, CBOR.String:
+      IF ev.kind = CBOR.ByteString THEN Put(dst, n, "b") ELSE Put(dst, n, "t") END;
+      IF ev.indefinite THEN Put(dst, n, "_")
+      ELSE PutInt(dst, n, ev.payload.count); Put(dst, n, ":"); PutHex(dst, n, src, ev.payload.start, ev.payload.count)
+      END
+  | CBOR.Array, CBOR.Map:
+      IF ev.kind = CBOR.Array THEN Put(dst, n, "a") ELSE Put(dst, n, "m") END;
+      IF ev.indefinite THEN Put(dst, n, "_") ELSE PutUInt(dst, n, ev.arg) END
+  | CBOR.Tagged: Put(dst, n, "g"); PutUInt(dst, n, ev.arg)
+  | CBOR.Boolean, CBOR.Null, CBOR.Undefined, CBOR.Simple: Put(dst, n, "s"); PutUInt(dst, n, ev.arg)
+  | CBOR.Float: Put(dst, n, "f"); PutInt(dst, n, ev.width); Put(dst, n, ":"); PutHexWord(dst, n, ev.arg, 2 * ev.width)
+  | CBOR.Break: Put(dst, n, "x")
+  END
+END PutEvent;
+
+PROCEDURE PutLayout(VAR dst: ARRAY OF BYTE; VAR n: INTEGER; ev: CBOR.Event);
+BEGIN
+  PutInt(dst, n, ev.offset); Put(dst, n, "+"); PutInt(dst, n, ev.size);
+  Put(dst, n, ":w"); PutInt(dst, n, ev.width); Put(dst, n, ":d"); PutInt(dst, n, ev.depth);
+  Put(dst, n, ":c"); PutInt(dst, n, ev.closed);
+  IF ev.complete THEN Put(dst, n, ":r") END;
+  PutByte(dst, n, 32)
+END PutLayout;
+
+PROCEDURE PutPosition(VAR dst: ARRAY OF BYTE; VAR n: INTEGER; r: CBOR.Reader);
+BEGIN
+  Put(dst, n, "="); PutInt(dst, n, CBOR.Offset(r)); Put(dst, n, "/"); PutInt(dst, n, CBOR.Depth(r))
+END PutPosition;
+
+(* Start r for limits: deterministic limits take the key scratch. *)
+PROCEDURE Start(VAR r: CBOR.Reader; limits: CBOR.Limits; stacked: BOOLEAN): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  IF CBOR.Deterministic IN limits.policy THEN ok := CBOR.ResetKeyed(r, kc, keys, limits)
+  ELSIF stacked THEN ok := CBOR.ResetWithStack(r, stack, limits)
+  ELSE ok := CBOR.Reset(r, limits)
+  END
+  RETURN ok
+END Start;
+
+PROCEDURE Pull(VAR r: CBOR.Reader; limits: CBOR.Limits; stacked: BOOLEAN; src: ARRAY OF BYTE; VAR live: Bytes.Range;
+               final: BOOLEAN; VAR ev: CBOR.Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF CBOR.Deterministic IN limits.policy THEN status := CBOR.NextKeyed(r, kc, keys, src, live, final, ev)
+  ELSIF stacked THEN status := CBOR.NextWithStack(r, stack, src, live, final, ev)
+  ELSE status := CBOR.Next(r, src, live, final, ev)
+  END
+  RETURN status
+END Pull;
+
+PROCEDURE Word(line: ARRAY OF BYTE; r: Bytes.Range; text: STRING): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  i := 0; same := TRUE;
+  WHILE same & (i < LEN(text)) DO
+    same := (i < r.count) & (line[r.start + i] = ORD(text[i])); INC(i)
+  END;
+  same := same & (i = r.count)
+  RETURN same
+END Word;
+
+(* policy[,key=value]... *)
+PROCEDURE ParsePolicy(line: ARRAY OF BYTE; spec: Bytes.Range; VAR limits: CBOR.Limits): BOOLEAN;
+VAR name, rest, key, value: Bytes.Range; status, v, at: INTEGER; ok: BOOLEAN;
+BEGIN
+  status := Bytes.CutByte(line, spec, ORD(","), name, rest);
+  IF status # Bytes.Found THEN name := spec; rest.start := spec.start + spec.count; rest.count := 0 END;
+  ok := TRUE; CBOR.Defaults(limits);
+  IF Word(line, name, "bounded") THEN
+  ELSIF Word(line, name, "strict") THEN limits.policy := {CBOR.Strict}
+  ELSIF Word(line, name, "full") THEN CBOR.Full(limits)
+  ELSIF Word(line, name, "det") THEN CBOR.Canonical(limits)
+  ELSIF Word(line, name, "detlf") THEN CBOR.Canonical(limits); INCL(limits.policy, CBOR.LengthFirst)
+  ELSIF Word(line, name, "seq") THEN CBOR.Full(limits); INCL(limits.policy, CBOR.Sequence)
+  ELSE ok := FALSE
+  END;
+  WHILE ok & (rest.count > 0) DO
+    status := Bytes.CutByte(line, rest, ORD(","), name, rest);
+    IF status # Bytes.Found THEN name := rest; rest.start := rest.start + rest.count; rest.count := 0 END;
+    ok := (Bytes.CutByte(line, name, ORD("="), key, value) = Bytes.Found)
+          & (P.IntegerField(line, value, v, at) = P.Ok);
+    IF ok THEN
+      IF Word(line, key, "depth") THEN limits.depth := v
+      ELSIF Word(line, key, "items") THEN limits.items := v
+      ELSIF Word(line, key, "payload") THEN limits.payload := v
+      ELSIF Word(line, key, "root") THEN limits.root := v
+      ELSIF Word(line, key, "keys") THEN limits.keys := v
+      ELSE ok := FALSE
+      END
+    END
+  END
+  RETURN ok
+END ParsePolicy;
+
+PROCEDURE Nibble(b: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF (b >= ORD("0")) & (b <= ORD("9")) THEN n := b - ORD("0")
+  ELSIF (b >= ORD("a")) & (b <= ORD("f")) THEN n := b - ORD("a") + 10
+  ELSE n := -1 END
+  RETURN n
+END Nibble;
+
+(* Decode data[0 .. n) whole, with the stack of this module where the policy
+   allows it; the splits use the reader's own. Tokens go to dst. Returns the final status. *)
+PROCEDURE Trace(limits: CBOR.Limits; n: INTEGER; VAR dst: ARRAY OF BYTE; VAR dn: INTEGER;
+                VAR lay: ARRAY OF BYTE; VAR ln: INTEGER; VAR errorAt: INTEGER): INTEGER;
+VAR r: CBOR.Reader; ev: CBOR.Event; live: Bytes.Range; status: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := Start(r, limits, TRUE); ASSERT(ok);
+  live.start := 0; live.count := n;
+  REPEAT
+    status := Pull(r, limits, TRUE, data, live, TRUE, ev);
+    IF status = CBOR.Ready THEN PutEvent(dst, dn, data, ev); PutByte(dst, dn, 32); PutLayout(lay, ln, ev) END
+  UNTIL status # CBOR.Ready;
+  PutPosition(lay, ln, r);
+  errorAt := CBOR.ErrorAt(r);
+  IF status = CBOR.End THEN Put(dst, dn, ".")
+  ELSE Put(dst, dn, "!"); PutStatus(dst, dn, status); Put(dst, dn, "@"); PutInt(dst, dn, errorAt)
+  END
+  RETURN status
+END Trace;
+
+(* The same decode with input split at k: bytes [0, k) arrive first, the
+   rest after compaction of the unread suffix into scratch. *)
+PROCEDURE SplitTrace(limits: CBOR.Limits; n, k: INTEGER; VAR dst: ARRAY OF BYTE; VAR dn: INTEGER;
+                     VAR lay: ARRAY OF BYTE; VAR ln: INTEGER);
+VAR r: CBOR.Reader; ev: CBOR.Event; live: Bytes.Range; status, fed: INTEGER; ok, final: BOOLEAN;
+BEGIN
+  ok := Start(r, limits, FALSE) & Bytes.Copy(data, 0, k, scratch, 0); ASSERT(ok);
+  live.start := 0; live.count := k; fed := k; final := FALSE;
+  REPEAT
+    status := Pull(r, limits, FALSE, scratch, live, final, ev);
+    IF status = CBOR.Ready THEN PutEvent(dst, dn, scratch, ev); PutByte(dst, dn, 32); PutLayout(lay, ln, ev)
+    ELSIF (status = CBOR.NeedMore) & ~final THEN
+      ok := Bytes.Move(scratch, live.start, live.count, 0)
+            & Bytes.Copy(data, fed, n - fed, scratch, live.count);
+      ASSERT(ok);
+      live.start := 0; live.count := live.count + n - fed; fed := n; final := TRUE;
+      status := CBOR.Ready
+    END
+  UNTIL status # CBOR.Ready;
+  PutPosition(lay, ln, r);
+  IF status = CBOR.End THEN Put(dst, dn, ".")
+  ELSE Put(dst, dn, "!"); PutStatus(dst, dn, status); Put(dst, dn, "@"); PutInt(dst, dn, CBOR.ErrorAt(r))
+  END
+END SplitTrace;
+
+PROCEDURE SameBytes(a: ARRAY OF BYTE; an: INTEGER; b: ARRAY OF BYTE; bn: INTEGER): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := an = bn; i := 0;
+  WHILE same & (i < an) DO same := a[i] = b[i]; INC(i) END
+  RETURN same
+END SameBytes;
+
+(* Re-encode every event; with check, try every shorter destination first. *)
+PROCEDURE Reencode(limits: CBOR.Limits; n: INTEGER; check: BOOLEAN; VAR atomic: BOOLEAN): INTEGER;
+VAR r: CBOR.Reader; ev: CBOR.Event; live: Bytes.Range; status, w, eu, cap, i, before: INTEGER;
+    ok: BOOLEAN; probe: ARRAY Small + 16 OF BYTE;
+BEGIN
+  ok := Start(r, limits, FALSE); ASSERT(ok);
+  live.start := 0; live.count := n; eu := 0;
+  REPEAT
+    status := Pull(r, limits, FALSE, data, live, TRUE, ev);
+    IF status = CBOR.Ready THEN
+      before := eu;
+      w := CBOR.WriteEvent(enc, eu, data, ev); ASSERT(w = CBOR.Ok);
+      IF check THEN
+        FOR cap := 0 TO eu - before - 1 DO
+          FOR i := 0 TO LEN(probe) - 1 DO probe[i] := 0A5H END;
+          i := LEN(probe) - cap;  (* used such that exactly cap bytes remain *)
+          w := CBOR.WriteEvent(probe, i, data, ev);
+          ok := (w = CBOR.NoSpace) & (i = LEN(probe) - cap);
+          FOR i := 0 TO LEN(probe) - 1 DO ok := ok & (probe[i] = 0A5H) END;
+          atomic := atomic & ok
+        END
+      END
+    END
+  UNTIL status # CBOR.Ready;
+  IF status # CBOR.End THEN eu := -1 END
+  RETURN eu
+END Reencode;
+
+PROCEDURE RunCase(line: ARRAY OF BYTE; spec, hex: Bytes.Range);
+VAR limits: CBOR.Limits; n, i, k, hi, lo, status, errorAt, eu: INTEGER; atomic, splitOk: BOOLEAN;
+    span: Bytes.Range;
+BEGIN
+  IF ~ParsePolicy(line, spec, limits) OR ODD(hex.count) OR (hex.count DIV 2 > DataCap) THEN
+    Put(out, used, "bad-case"); PutByte(out, used, 10)
+  ELSE
+    n := hex.count DIV 2;
+    FOR i := 0 TO n - 1 DO
+      hi := Nibble(line[hex.start + 2 * i]); lo := Nibble(line[hex.start + 2 * i + 1]);
+      ASSERT((hi >= 0) & (lo >= 0)); data[i] := hi * 16 + lo
+    END;
+    wholeUsed := 0; layWholeUsed := 0;
+    status := Trace(limits, n, whole, wholeUsed, layWhole, layWholeUsed, errorAt);
+    span.start := 0; span.count := wholeUsed;
+    ASSERT(Buf.AppendRange(out, used, whole, span));
+    PutByte(out, used, 9);
+    IF n > Small THEN Put(out, used, "-")
+    ELSE
+      FOR k := 0 TO n - 1 DO
+        IF k > 0 THEN Put(out, used, ",") END;
+        partUsed := 0; layPartUsed := 0;
+        status := Trace(limits, k, part, partUsed, layPart, layPartUsed, errorAt);
+        PutInt(out, used, k); Put(out, used, ":"); PutStatus(out, used, status);
+        Put(out, used, "@"); PutInt(out, used, errorAt)
+      END
+    END;
+    PutByte(out, used, 9);
+    IF n > Small THEN Put(out, used, "-")
+    ELSE
+      splitOk := TRUE; k := 1;
+      WHILE splitOk & (k < n) DO
+        partUsed := 0; layPartUsed := 0; SplitTrace(limits, n, k, part, partUsed, layPart, layPartUsed);
+        splitOk := SameBytes(whole, wholeUsed, part, partUsed)
+                   & SameBytes(layWhole, layWholeUsed, layPart, layPartUsed);
+        IF splitOk THEN INC(k) END
+      END;
+      IF splitOk THEN Put(out, used, "ok") ELSE Put(out, used, "split"); PutInt(out, used, k) END
+    END;
+    PutByte(out, used, 9);
+    atomic := TRUE;
+    eu := Reencode(limits, n, n <= Small, atomic);
+    IF eu < 0 THEN Put(out, used, "-") ELSE PutHex(out, used, enc, 0, eu) END;
+    PutByte(out, used, 9);
+    IF n > Small THEN Put(out, used, "-") ELSIF atomic THEN Put(out, used, "ok") ELSE Put(out, used, "fail") END;
+    PutByte(out, used, 9);
+    (* diagnostic notation of the whole input, or the failure *)
+    wholeUsed := 0; span.start := 0; span.count := n;
+    status := Diag.Render(data, span, limits, keys, whole, wholeUsed, errorAt);
+    IF status = Diag.Ok THEN
+      span.count := wholeUsed; ASSERT(Buf.AppendRange(out, used, whole, span))
+    ELSE Put(out, used, "!"); PutStatus(out, used, status); Put(out, used, "@"); PutInt(out, used, errorAt)
+    END;
+    PutByte(out, used, 9);
+    span.start := 0; span.count := layWholeUsed;
+    ASSERT(Buf.AppendRange(out, used, layWhole, span));
+    PutByte(out, used, 10)
+  END
+END RunCase;
+
+(* ---- the comparison ---- *)
+
+PROCEDURE Tell(s: STRING);
+BEGIN ASSERT(C.PrintLine(s) = 0)
+END Tell;
+
+PROCEDURE Input(data: BYTES): STRING;
+CONST Digits = "0123456789abcdef";
+VAR s: STRING; i, n: INTEGER;
+BEGIN
+  n := LEN(data); IF n > 100 THEN n := 100 END; FOR i := 0 TO n - 1 DO s := s + STR(Digits[data[i] DIV 16]) + STR(Digits[data[i] MOD 16]) END
+RETURN s
+END Input;
+
+(* Column by column. Returns whether all agree, and prints each that does not. *)
+PROCEDURE Agree(i: INTEGER; expected: L.Line): BOOLEAN;
+VAR column, a, b, aStart, bStart: INTEGER; name: STRING; ok, same: BOOLEAN;
+
+  PROCEDURE Part(data: ARRAY OF BYTE; from, to: INTEGER): STRING;
+  VAR text: STRING; k: INTEGER;
+  BEGIN
+    IF to > from + 200 THEN to := from + 200 END;
+    FOR k := from TO to - 1 DO IF (data[k] >= 32) & (data[k] < 127) THEN text := text + STR(CHR(data[k])) ELSE text := text + "?" END END
+  RETURN text
+  END Part;
+
+BEGIN
+  a := 0; b := 0; ok := TRUE;
+  FOR column := 0 TO 6 DO
+    aStart := a; bStart := b;
+    WHILE (a < expected.n) & (expected.at[a] # 9) DO INC(a) END; WHILE (b < used - 1) & (out[b] # 9) DO INC(b) END;
+    same := a - aStart = b - bStart; WHILE same & (aStart < a) & (expected.at[aStart] = out[bStart]) DO INC(aStart); INC(bStart) END;
+    IF ~same OR (aStart < a) THEN
+      CASE column OF 0: name := "trace" | 1: name := "truncations" | 2: name := "splits" | 3: name := "reencode" | 4: name := "atomic" | 5: name := "diag" | 6: name := "layout" END;
+      ok := FALSE; WHILE (aStart > 0) & (expected.at[aStart - 1] # 9) DO DEC(aStart) END; WHILE (bStart > 0) & (out[bStart - 1] # 9) DO DEC(bStart) END;
+      Tell("FAIL " + K.name[i] + " [" + K.policy[i] + "] " + name + " input=" + Input(K.data[i])); Tell("  expected " + Part(expected.at, aStart, a)); Tell("  actual   " + Part(out, bStart, b))
+    END;
+    INC(a); INC(b)
+  END
+RETURN ok & (a = expected.n + 1) & (b = used)
+END Agree;
+
+(* The oracle against the outcomes found by hand: the end of the first column. *)
+PROCEDURE CheckOracle;
+VAR i, k, from: INTEGER; p: Model.Policy;
+BEGIN
+  Model.Named("full", p);
+  FOR i := 0 TO K.hand - 1 DO
+    line.n := 0; Show.Expected(line, I.Hex(K.indefinite[i]), p); k := 0; WHILE line.at[k] # 9 DO INC(k) END; from := k - LEN(K.outcome[i]);
+    ASSERT((from = 0) OR (line.at[from - 1] = 32)); FOR k := 0 TO LEN(K.outcome[i]) - 1 DO ASSERT(line.at[from + k] = ORD(K.outcome[i][k])) END
+  END
+END CheckOracle;
+
+(* All cases through the library and the oracle. With wrong, the first expectation is spoiled on purpose. *)
+PROCEDURE Compare(wrong: BOOLEAN): INTEGER;
+VAR i, k, failures: INTEGER; spec, hex: Bytes.Range; p: Model.Policy;
+BEGIN
+  CheckOracle; failures := 0;
+  FOR i := 0 TO K.count - 1 DO
+    Model.Named(K.policy[i], p); line.n := 0; Show.Expected(line, K.data[i], p); IF wrong & (i = 0) THEN line.at[0] := ORD("?") END;
+    text.n := 0; L.Say(text, K.policy[i]); spec.start := 0; spec.count := text.n; hex.start := text.n; L.HexAll(text, K.data[i], 0, LEN(K.data[i])); hex.count := text.n - hex.start;
+    used := 0; RunCase(text.at, spec, hex); IF ~Agree(i, line) THEN INC(failures) END
+  END;
+  Tell(Text.FromInt(K.count) + " cases, " + Text.FromInt(failures) + " failures"); k := ORD(failures > 0)
+RETURN k
+END Compare;
+
+(* ---- data for other clients ---- *)
+
+(* The records of benchmarks/README.md. *)
+PROCEDURE Corpus(count: INTEGER);
+VAR i, k: INTEGER; digits: STRING;
+
+  PROCEDURE Put(part: BYTES);
+  VAR i: INTEGER;
+  BEGIN FOR i := 0 TO LEN(part) - 1 DO L.Byte(line, part[i]) END
+  END Put;
+
+BEGIN
+  line.n := 0; Put(I.Head(4, count));
+  FOR i := 0 TO count - 1 DO
+    digits := Text.FromInt(100000 + i); Put(I.Head(5, 6) + I.Head(0, 1) + I.Head(0, i) + I.Head(0, 2)); Put(I.Head(3, 14)); L.Say(line, "customer-");
+    FOR k := 1 TO 5 DO L.Byte(line, ORD(digits[k])) END;
+    Put(I.Head(0, 3) + I.Head(2, 32)); FOR k := 0 TO 31 DO L.Byte(line, (7 * k + i) MOD 256) END; Put(I.Head(0, 4) + I.Head(0, -1 - i));
+    Put(I.Str("tags") + I.Head(4, 3) + I.Head(0, i MOD 24) + I.Head(0, 24 + i MOD 200) + I.Head(0, 1000 + i)); Put(I.Str("tier"));
+    CASE i MOD 3 OF 0: Put(I.Str("gold")) | 1: Put(I.Str("silver")) | 2: Put(I.Str("bronze")) END
+  END
+END Corpus;
+
+PROCEDURE Send;
+VAR all: Bytes.Range; sent: INTEGER;
+BEGIN all.start := 0; all.count := line.n; ASSERT(C.WriteAllRange(C.Stdout, line.at, all, sent) = IO.Ok)
+END Send;
+
+PROCEDURE main*(): INTEGER;
+VAR status: INTEGER; what: STRING;
+BEGIN
+  status := 0; what := "compare"; IF Process.ArgumentCount() = 1 THEN ASSERT(Process.Argument(0, what) = 0) END;
+  IF what = "corpus" THEN Corpus(4000); Send
+  ELSE
+    K.Make;
+    IF what = "cases" THEN K.Print(line); Send ELSE ASSERT((what = "compare") OR (what = "wrong")); status := Compare(what = "wrong") END
+  END
+  RETURN status
+END main;
+END Main.
