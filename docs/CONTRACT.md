@@ -1,7 +1,7 @@
 # @oberon/cbor contract
 
-This contract was frozen before the implementation (stage 1) and extended in
-stages 3 and 4. The independent oracle (`tests/oracle/cbor_oracle.py`)
+This contract was written before the implementation and extended with it.
+The independent oracle (`tests/oracle/cbor_oracle.py`)
 implements this text, not the Oberon code. Expectations always come from
 the oracle or from RFC 8949, never from the implementation.
 
@@ -23,7 +23,7 @@ event from `data[remaining.start ..+ remaining.count]`.
 - A failure is sticky. Later calls return `InvalidState` until `Reset`.
   `ErrorAt(r)` gives the stream offset.
 
-Deterministic reading (docs/READER-MEMORY.md). Key order is checked after
+Deterministic reading. Key order is checked after
 the caller may have discarded the input, so the reader keeps earlier keys.
 That storage is the caller's:
 
@@ -39,8 +39,8 @@ That storage is the caller's:
   another reader, a scratch array of another length, or a reader started
   with `Reset`. `Next` gives `InvalidState` for a keyed reader.
 - The caller passes the same scratch array, unchanged, to every call of one
-  stream. A different array of the same length is not detected (DX.md
-  CBOR-M2).
+  stream. A different array of the same length is not detected: a module
+  cannot keep a reference to the caller's array.
 - `InvalidRange` (bad coordinates) changes nothing.
 
 Event fields:
@@ -159,8 +159,7 @@ Aliasing:
 
 - `WriteBytes`, `WriteText`, `WriteRaw`, `WriteBignum` and `WriteEvent`
   take a source array. It must not share storage with `dst`, the rule of
-  RC2's `Bytes.Copy` and `Buf`. The language gives no way to check this
-  (DX.md CBOR-M1).
+  `Bytes.Copy` and `Buf`. The language gives no way to check this.
 - With shared storage, the status is the one distinct arrays would give and
   nothing outside `dst` is touched, but the bytes written are unspecified.
 - `WriteBytesWithin`, `WriteTextWithin`, `WriteRawWithin` and

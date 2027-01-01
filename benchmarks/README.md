@@ -50,8 +50,7 @@ Oberon has no counterpart for `free`: the node array is reused.
 - Heap counters come from the Oberon binary's `--heap-stats`.
 - Oberon: release pin, `-O` (Clang -O2). C: clang 18 `-O2 -DNDEBUG`, built
   out of tree.
-- Runs only through the native gate: never 00:45–09:00, and only with load
-  below 12 and 4 GiB free.
+- Runs only through the native gate.
 
 The Oberon client is `benchmarks/oberon` (a Gritpack package). The C client
 and the run script live outside the package (`E/oracle/c/bench.c`,

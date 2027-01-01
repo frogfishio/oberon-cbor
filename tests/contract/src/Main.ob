@@ -1,3 +1,5 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
 (* Stage 1 external contract, written against the public API only.
    Fixture (RFC 8949 diagnostic notation):

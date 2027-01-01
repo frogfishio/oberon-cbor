@@ -1,5 +1,176 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
-IMPORT CBOR, Bytes, D := CBOR.Document;
+IMPORT CBOR, Bytes, D := CBOR.Document, U := Bits.U64;
+
+PROCEDURE PublicAccessorsAndWriter;
+VAR buf: ARRAY 64 OF BYTE; used, stamp: INTEGER; bits: UINT64; flag: BOOLEAN;
+    limits: CBOR.Limits; reader: CBOR.Reader; ev: CBOR.Event; range: Bytes.Range;
+    doc: D.Doc; nodes: ARRAY 2 OF D.Node; root, child: D.Ref;
+BEGIN
+  CBOR.Defaults(limits); ASSERT(CBOR.ValidLimits(limits));
+  limits.depth := 0; ASSERT(~CBOR.ValidLimits(limits)); CBOR.Full(limits);
+  used := 0;
+  ASSERT(CBOR.WriteHead(buf, used, 0, U.FromWord(1)) = CBOR.Ok);
+  ASSERT(CBOR.WriteNegative(buf, used, U.FromWord(0)) = CBOR.Ok);
+  ASSERT(CBOR.WriteArray(buf, used, 1) = CBOR.Ok);
+  ASSERT(CBOR.WriteTag(buf, used, U.FromWord(1)) = CBOR.Ok);
+  ASSERT(CBOR.WriteSimple(buf, used, 0) = CBOR.Ok);
+  ASSERT(CBOR.WriteBool(buf, used, TRUE) = CBOR.Ok);
+  ASSERT(CBOR.WriteNull(buf, used) = CBOR.Ok);
+  ASSERT(CBOR.WriteUndefined(buf, used) = CBOR.Ok);
+  ASSERT(CBOR.WriteFloatBits(buf, used, 2, U.FromWord(0)) = CBOR.Ok);
+  ASSERT(CBOR.WriteDoubleBits(buf, used, U.FromWord(0)) = CBOR.Ok);
+  ASSERT(CBOR.WriteIndefinite(buf, used, 4) = CBOR.Ok);
+  ASSERT(CBOR.WriteBreak(buf, used) = CBOR.Ok);
+  ASSERT((buf[0] = 1) & (buf[1] = 32) & (buf[2] = 129) & (buf[3] = 193));
+  ASSERT((buf[4] = 224) & (buf[5] = 245) & (buf[6] = 246) & (buf[7] = 247));
+  ASSERT((buf[8] = 249) & (buf[11] = 249) & (buf[14] = 159) & (buf[15] = 255));
+  buf[0] := 245; range.start := 0; range.count := 1;
+  ASSERT(CBOR.Reset(reader, limits)); ASSERT(CBOR.Next(reader, buf, range, TRUE, ev) = CBOR.Ready);
+  flag := FALSE; ASSERT(CBOR.AsBool(ev, flag) & flag); ASSERT(CBOR.Length(ev) = -1);
+  ASSERT(~CBOR.AsDoubleBits(ev, bits));
+  buf[0] := 249; buf[1] := 0; buf[2] := 0; range.start := 0; range.count := 3;
+  ASSERT(CBOR.Reset(reader, limits)); ASSERT(CBOR.Next(reader, buf, range, TRUE, ev) = CBOR.Ready);
+  ASSERT(CBOR.AsDoubleBits(ev, bits) & (bits = U.FromWord(0)));
+  buf[0] := 129; buf[1] := 1; range.start := 0; range.count := 2;
+  ASSERT(CBOR.Reset(reader, limits)); ASSERT(D.Begin(doc, nodes, D.Borrowed));
+  ASSERT(CBOR.Next(reader, buf, range, TRUE, ev) = CBOR.Ready); ASSERT(D.Add(doc, nodes, buf, ev) = D.Ok);
+  ASSERT(CBOR.Next(reader, buf, range, TRUE, ev) = CBOR.Ready); ASSERT(D.Add(doc, nodes, buf, ev) = D.Ok);
+  D.Complete(doc, TRUE); ASSERT(D.Count(doc) = 2); ASSERT(D.Root(doc, nodes, root) = D.Ok);
+  ASSERT(D.Check(doc, nodes, root)); stamp := D.Stamp(doc);
+  ASSERT(D.Child(doc, nodes, root, 0, child) = D.Ok);
+  ASSERT(D.First(doc, nodes, root, child) = D.Ok);
+  ASSERT(D.NextSibling(doc, nodes, child, root) = D.Missing);
+  D.Clear(doc); ASSERT((D.Count(doc) = 0) & (D.Stamp(doc) # stamp));
+  ASSERT(~D.Check(doc, nodes, child))
+END PublicAccessorsAndWriter;
+
+(* Read data[0 .. n) from a fresh reader until a status other than Ready. *)
+PROCEDURE ReadAll(limits: CBOR.Limits; data: ARRAY OF BYTE; n: INTEGER; final: BOOLEAN;
+                  VAR r: CBOR.Reader; VAR events: INTEGER): INTEGER;
+VAR ev: CBOR.Event; live: Bytes.Range; status: INTEGER;
+BEGIN
+  ASSERT(CBOR.Reset(r, limits));
+  live.start := 0; live.count := n; events := 0;
+  REPEAT
+    status := CBOR.Next(r, data, live, final, ev);
+    IF status = CBOR.Ready THEN INC(events) END
+  UNTIL status # CBOR.Ready
+  RETURN status
+END ReadAll;
+
+(* Each caller budget accepts input that fills it exactly and refuses one
+   byte or event more, at the head that goes past it and before its payload
+   has arrived. A refused reader stays refused and consumes nothing more. *)
+PROCEDURE Budgets;
+VAR limits: CBOR.Limits; r: CBOR.Reader; ev: CBOR.Event; live: Bytes.Range;
+    data: ARRAY 16 OF BYTE; events, i: INTEGER;
+BEGIN
+  data[0] := 42H; data[1] := 61H; data[2] := 62H;        (* h'6162', 3 bytes *)
+  CBOR.Defaults(limits); limits.root := 3;
+  ASSERT((ReadAll(limits, data, 3, TRUE, r, events) = CBOR.End) & (events = 1));
+  limits.root := 2;
+  ASSERT((ReadAll(limits, data, 1, FALSE, r, events) = CBOR.TooLarge) & (events = 0) & (CBOR.ErrorAt(r) = 0));
+  live.start := 0; live.count := 3;
+  ASSERT((CBOR.Next(r, data, live, TRUE, ev) = CBOR.InvalidState) & (live.count = 3) & (CBOR.Offset(r) = 0));
+  CBOR.Defaults(limits); limits.payload := 2;
+  ASSERT((ReadAll(limits, data, 3, TRUE, r, events) = CBOR.End) & (events = 1));
+  limits.payload := 1;
+  ASSERT((ReadAll(limits, data, 1, FALSE, r, events) = CBOR.TooLarge) & (CBOR.ErrorAt(r) = 0));
+  (* a byte string that declares 2^63 - 9 bytes, with no payload limit *)
+  data[0] := 5BH; data[1] := 7FH; FOR i := 2 TO 7 DO data[i] := 0FFH END; data[8] := 0F7H;
+  CBOR.Defaults(limits); limits.payload := 9223372036854775807; limits.root := CBOR.MaxRoot;
+  ASSERT((ReadAll(limits, data, 9, FALSE, r, events) = CBOR.TooLarge) & (CBOR.ErrorAt(r) = 0) & (events = 0));
+  data[0] := 82H; data[1] := 1; data[2] := 2;            (* [1, 2]: 3 events *)
+  CBOR.Defaults(limits); limits.items := 3;
+  ASSERT((ReadAll(limits, data, 3, TRUE, r, events) = CBOR.End) & (events = 3));
+  limits.items := 2;
+  ASSERT((ReadAll(limits, data, 1, FALSE, r, events) = CBOR.TooMany) & (CBOR.ErrorAt(r) = 0))
+END Budgets;
+
+(* Nesting as deep as the limit allows, and one level more. *)
+PROCEDURE Nesting;
+VAR limits: CBOR.Limits; r: CBOR.Reader; data: ARRAY CBOR.MaxDepth + 2 OF BYTE; events, i: INTEGER;
+BEGIN
+  CBOR.Defaults(limits); limits.depth := CBOR.MaxDepth;
+  FOR i := 0 TO CBOR.MaxDepth - 1 DO data[i] := 81H END; data[CBOR.MaxDepth] := 0;
+  ASSERT((ReadAll(limits, data, CBOR.MaxDepth + 1, TRUE, r, events) = CBOR.End) & (events = CBOR.MaxDepth + 1));
+  data[CBOR.MaxDepth] := 81H; data[CBOR.MaxDepth + 1] := 0;
+  ASSERT((ReadAll(limits, data, CBOR.MaxDepth + 2, TRUE, r, events) = CBOR.TooDeep)
+         & (CBOR.ErrorAt(r) = CBOR.MaxDepth) & (events = CBOR.MaxDepth));
+  CBOR.Defaults(limits);
+  ASSERT((ReadAll(limits, data, CBOR.MaxDepth + 2, TRUE, r, events) = CBOR.TooDeep)
+         & (CBOR.ErrorAt(r) = CBOR.DefaultDepth));
+  limits.depth := CBOR.MaxDepth + 1; ASSERT(~CBOR.ValidLimits(limits) & ~CBOR.Reset(r, limits))
+END Nesting;
+
+(* Truncated and malformed input, and a head split across two pieces. *)
+PROCEDURE Refusals;
+VAR limits: CBOR.Limits; r: CBOR.Reader; ev: CBOR.Event; live: Bytes.Range;
+    data: ARRAY 4 OF BYTE; events, value: INTEGER;
+BEGIN
+  CBOR.Defaults(limits);
+  data[0] := 82H; data[1] := 1;                          (* [1, ... cut short *)
+  ASSERT((ReadAll(limits, data, 2, TRUE, r, events) = CBOR.Truncated) & (CBOR.ErrorAt(r) = 2) & (events = 2));
+  live.start := 0; live.count := 2;
+  ASSERT(CBOR.Next(r, data, live, TRUE, ev) = CBOR.InvalidState);
+  data[0] := 1CH;                                        (* reserved additional information *)
+  ASSERT((ReadAll(limits, data, 1, TRUE, r, events) = CBOR.Malformed) & (CBOR.ErrorAt(r) = 0) & (events = 0));
+  data[0] := 19H; data[1] := 1; data[2] := 0;            (* 256, its head in two pieces *)
+  ASSERT((ReadAll(limits, data, 2, FALSE, r, events) = CBOR.NeedMore) & (CBOR.Offset(r) = 0));
+  live.start := 0; live.count := 3;
+  ASSERT((CBOR.Next(r, data, live, TRUE, ev) = CBOR.Ready) & CBOR.AsInt(ev, value) & (value = 256) & (live.count = 0));
+  ASSERT(CBOR.Next(r, data, live, TRUE, ev) = CBOR.End)
+END Refusals;
+
+(* Build a borrowed document of data[0 .. n). *)
+PROCEDURE Build(limits: CBOR.Limits; data: ARRAY OF BYTE; n: INTEGER;
+                VAR doc: D.Doc; VAR nodes: ARRAY OF D.Node; VAR root: D.Ref);
+VAR r: CBOR.Reader; ev: CBOR.Event; live: Bytes.Range; status: INTEGER;
+BEGIN
+  ASSERT(CBOR.Reset(r, limits) & D.Begin(doc, nodes, D.Borrowed));
+  live.start := 0; live.count := n;
+  status := CBOR.Next(r, data, live, TRUE, ev);
+  WHILE status = CBOR.Ready DO
+    ASSERT(D.Add(doc, nodes, data, ev) = D.Ok);
+    status := CBOR.Next(r, data, live, TRUE, ev)
+  END;
+  ASSERT((status = CBOR.End) & D.IsReady(doc) & (D.Root(doc, nodes, root) = D.Ok))
+END Build;
+
+(* A key that follows a nested value is still found. *)
+PROCEDURE Links;
+VAR limits: CBOR.Limits; doc: D.Doc; nodes: ARRAY 8 OF D.Node; root, v: D.Ref; node: D.Node;
+    data: ARRAY 8 OF BYTE;
+BEGIN
+  data[0] := 0A2H; data[1] := 1; data[2] := 81H; data[3] := 2; data[4] := 3; data[5] := 4;  (* {1: [2], 3: 4} *)
+  CBOR.Defaults(limits); Build(limits, data, 6, doc, nodes, root);
+  ASSERT(D.FindInt(doc, nodes, root, 3, v) = D.Ok);
+  ASSERT((D.Get(doc, nodes, v, node) = D.Ok) & (node.kind = CBOR.Unsigned) & (node.arg = U.FromWord(4)));
+  ASSERT((D.FindInt(doc, nodes, root, 1, v) = D.Ok) & (D.Get(doc, nodes, v, node) = D.Ok)
+         & (node.kind = CBOR.Array) & (node.count = 1));
+  ASSERT(D.FindInt(doc, nodes, root, 2, v) = D.Missing)
+END Links;
+
+(* Write keeps indefinite items as they were, breaks included, and writes
+   all or nothing. *)
+PROCEDURE IndefiniteWrite;
+VAR limits: CBOR.Limits; doc: D.Doc; nodes: ARRAY 8 OF D.Node; root, c: D.Ref;
+    data, out: ARRAY 7 OF BYTE; short: ARRAY 6 OF BYTE; used, i: INTEGER; same: BOOLEAN;
+BEGIN
+  data[0] := 9FH; data[1] := 81H; data[2] := 9FH; data[3] := 1; data[4] := 0FFH;
+  data[5] := 2; data[6] := 0FFH;                         (* [_ [[_ 1]], 2] *)
+  CBOR.Full(limits); Build(limits, data, 7, doc, nodes, root);
+  used := 0;
+  ASSERT((D.Write(doc, nodes, data, root, short, used) = CBOR.NoSpace) & (used = 0));
+  ASSERT((D.Write(doc, nodes, data, root, out, used) = D.Ok) & (used = 7));
+  same := TRUE; FOR i := 0 TO 6 DO same := same & (out[i] = data[i]) END; ASSERT(same);
+  ASSERT(D.Child(doc, nodes, root, 0, c) = D.Ok);
+  used := 0;
+  ASSERT((D.Write(doc, nodes, data, c, out, used) = D.Ok) & (used = 4));
+  same := TRUE; FOR i := 0 TO 3 DO same := same & (out[i] = data[i + 1]) END; ASSERT(same)
+END IndefiniteWrite;
 
 PROCEDURE main(): INTEGER;
 VAR input, output: ARRAY 2 OF BYTE; small: ARRAY 1 OF BYTE;
@@ -24,7 +195,10 @@ BEGIN
   IF (result = 0) & (CBOR.WriteInt(small, used, 24) # CBOR.NoSpace) THEN result := 45 END;
   IF (result = 0) & ((used # 0) OR (small[0] # 165)) THEN result := 46 END;
   IF (result = 0) & (CBOR.WriteInt(output, used, 24) # CBOR.Ok) THEN result := 47 END;
-  IF (result = 0) & ((used # 2) OR (output[0] # 24) OR (output[1] # 24)) THEN result := 48 END
+  IF (result = 0) & ((used # 2) OR (output[0] # 24) OR (output[1] # 24)) THEN result := 48 END;
+  IF result = 0 THEN
+    PublicAccessorsAndWriter; Budgets; Nesting; Refusals; Links; IndefiniteWrite
+  END
 RETURN result
 END main;
 END Main.

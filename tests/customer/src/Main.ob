@@ -1,3 +1,5 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
 (* Stage 3: a real consumer of CBOR.Document and CBOR.Retained.
    Records (synthetic; no Residiuum vectors exist, so this is not Residiuum

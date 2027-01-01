@@ -1,0 +1,79 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+(* Write a small map as CBOR, show it, read it back into a document, look a
+   value up, and check that the document writes back the same bytes. *)
+IMPORT CBOR, D := CBOR.Document, Diag := CBOR.Diag, U := Bits.U64,
+       IO, C := IO.Console, Text, Bytes;
+
+VAR wire, copy: ARRAY 64 OF BYTE;   (* the encoded map, and what is written back *)
+    size: INTEGER;                  (* how much of wire is used *)
+
+PROCEDURE Put(word: STRING; VAR dst: ARRAY OF BYTE; VAR part: Bytes.Range);
+VAR bytes: BYTES; i: INTEGER;
+BEGIN
+  bytes := Text.Encode(word);
+  FOR i := 0 TO LEN(bytes) - 1 DO dst[i] := bytes[i] END;
+  part.start := 0; part.count := LEN(bytes)
+END Put;
+
+PROCEDURE AddText(word: STRING);
+VAR text: ARRAY 16 OF BYTE; part: Bytes.Range;
+BEGIN
+  Put(word, text, part);
+  ASSERT(CBOR.WriteText(wire, size, text, part) = CBOR.Ok)
+END AddText;
+
+PROCEDURE Write;
+BEGIN
+  size := 0;
+  ASSERT(CBOR.WriteMap(wire, size, 2) = CBOR.Ok);
+  AddText("name"); AddText("Ada");
+  AddText("born"); ASSERT(CBOR.WriteInt(wire, size, 1815) = CBOR.Ok)
+END Write;
+
+PROCEDURE Show;
+VAR limits: CBOR.Limits; text: ARRAY 128 OF BYTE; none: ARRAY 1 OF BYTE;
+    part, shown: Bytes.Range; used, at: INTEGER; value: STRING;
+BEGIN
+  CBOR.Defaults(limits); part.start := 0; part.count := size; used := 0;
+  ASSERT(Diag.Render(wire, part, limits, none, text, used, at) = Diag.Ok);
+  ASSERT(Bytes.Prefix(text, used, shown) & (Text.DecodeField(text, shown, value, at) = 0));
+  ASSERT(C.PrintLine(Text.FromInt(size) + " bytes: " + value) = IO.Ok)
+END Show;
+
+PROCEDURE Read;
+VAR r: CBOR.Reader; limits: CBOR.Limits; ev: CBOR.Event; live, part: Bytes.Range;
+    doc: D.Doc; nodes: ARRAY 8 OF D.Node; root, born: D.Ref; node: D.Node;
+    key: ARRAY 16 OF BYTE; status, year, used, i: INTEGER; same: BOOLEAN;
+BEGIN
+  CBOR.Defaults(limits);
+  ASSERT(CBOR.Reset(r, limits) & D.Begin(doc, nodes, D.Borrowed));
+  live.start := 0; live.count := size;
+  status := CBOR.Next(r, wire, live, TRUE, ev);
+  WHILE status = CBOR.Ready DO
+    ASSERT(D.Add(doc, nodes, wire, ev) = D.Ok);
+    status := CBOR.Next(r, wire, live, TRUE, ev)
+  END;
+  ASSERT((status = CBOR.End) & D.IsReady(doc) & (D.Root(doc, nodes, root) = D.Ok));
+
+  Put("born", key, part);
+  ASSERT(D.FindText(doc, nodes, wire, root, key, part, born) = D.Ok);
+  ASSERT((D.Get(doc, nodes, born, node) = D.Ok) & (node.kind = CBOR.Unsigned));
+  ASSERT(U.ToInteger(node.arg, year) & (year = 1815));
+  ASSERT(C.PrintLine("born: " + Text.FromInt(year)) = IO.Ok);
+
+  used := 0;
+  ASSERT(D.Write(doc, nodes, wire, root, copy, used) = D.Ok);
+  same := used = size;
+  FOR i := 0 TO size - 1 DO same := same & (copy[i] = wire[i]) END;
+  ASSERT(same);
+  ASSERT(C.PrintLine("written back: the same " + Text.FromInt(used) + " bytes") = IO.Ok)
+END Read;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Write; Show; Read
+  RETURN 0
+END main;
+END Main.

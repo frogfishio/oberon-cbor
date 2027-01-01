@@ -1,178 +1,389 @@
-# @oberon/cbor
+# CBOR for Oberon
 
-A pure Oberon-07z CBOR library for [RFC 8949](https://www.rfc-editor.org/rfc/rfc8949).
-It provides a bounded streaming event reader, atomic writer, document index,
-diagnostic rendering and arena-retained documents. Version 0.1.0 is MIT
-licensed and depends on `@oberon/stdlib` exactly `=1.0.0`. Direct consumers
-of `Arena` or `Bytes` must also declare that dependency.
+Read and write [CBOR](https://www.rfc-editor.org/rfc/rfc8949), the compact
+binary data format of RFC 8949, in memory you own. The reader takes the input in
+whatever pieces it arrives and hands back one event at a time: a head and, for
+a string, its bytes. The writer adds one whole item or changes nothing, so a
+full buffer is emptied and tried again without losing or repeating a byte. A
+document keeps the events of one item in nodes you own, so you can look keys up
+and write the item back exactly, and diagnostic notation shows any item as
+text.
 
-## Consumer example
+`CBOR`, `CBOR.Document` and `CBOR.Diag` allocate no memory. `CBOR.Retained`
+keeps a document's bytes in an `Arena` block, which needs a heap. Floats are
+kept as their exact IEEE 754 bits, so a value and its NaN payload survive
+reading and writing unchanged.
 
-For a package available from the public registry, create `gritpack.toml` in
-an empty directory:
+## Getting started
 
-```toml
-[package]
-name = "@oberon/cbor-demo"
-version = "0.1.0"
-dialect = "oberon/07z"
-encoding = "source/utf8"
-files = ["src/**"]
+The commands below use a Unix shell. Gritpack shows you the
+[Oberon](https://oberonlang.org) compiler licence and asks you to accept it.
 
-[dependencies]
-"@oberon/stdlib" = "=1.0.0"
+```sh
+curl -fsSL https://get.gritpack.org/install/gritpack | sh
+export PATH="$HOME/.frogfish/gritpack/bin:$PATH"
+gritpack install oberon
+oberon new demo
+cd demo
+gritpack add @oberon/cbor '=0.1.0'
+gritpack add @oberon/stdlib '=1.0.0'
 ```
 
-The manifest pins the published stdlib directly because the client imports
-`Arena` and `Bytes`. Run `gritpack add @oberon/cbor '=0.1.0'` and
-`gritpack verify`. Save this as
-`src/Main.ob`:
+Put this in `src/main.ob`. CBOR itself uses the standard library; the example
+also uses it for text and printing.
 
 ```oberon
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
-IMPORT C := CBOR, D := CBOR.Document, R := CBOR.Retained, Arena, Bytes;
+(* Write a small map as CBOR, show it, read it back into a document, look a
+   value up, and check that the document writes back the same bytes. *)
+IMPORT CBOR, D := CBOR.Document, Diag := CBOR.Diag, U := Bits.U64,
+       IO, C := IO.Console, Text, Bytes;
+
+VAR wire, copy: ARRAY 64 OF BYTE;   (* the encoded map, and what is written back *)
+    size: INTEGER;                  (* how much of wire is used *)
+
+PROCEDURE Put(word: STRING; VAR dst: ARRAY OF BYTE; VAR part: Bytes.Range);
+VAR bytes: BYTES; i: INTEGER;
+BEGIN
+  bytes := Text.Encode(word);
+  FOR i := 0 TO LEN(bytes) - 1 DO dst[i] := bytes[i] END;
+  part.start := 0; part.count := LEN(bytes)
+END Put;
+
+PROCEDURE AddText(word: STRING);
+VAR text: ARRAY 16 OF BYTE; part: Bytes.Range;
+BEGIN
+  Put(word, text, part);
+  ASSERT(CBOR.WriteText(wire, size, text, part) = CBOR.Ok)
+END AddText;
+
+PROCEDURE Write;
+BEGIN
+  size := 0;
+  ASSERT(CBOR.WriteMap(wire, size, 2) = CBOR.Ok);
+  AddText("name"); AddText("Ada");
+  AddText("born"); ASSERT(CBOR.WriteInt(wire, size, 1815) = CBOR.Ok)
+END Write;
+
+PROCEDURE Show;
+VAR limits: CBOR.Limits; text: ARRAY 128 OF BYTE; none: ARRAY 1 OF BYTE;
+    part, shown: Bytes.Range; used, at: INTEGER; value: STRING;
+BEGIN
+  CBOR.Defaults(limits); part.start := 0; part.count := size; used := 0;
+  ASSERT(Diag.Render(wire, part, limits, none, text, used, at) = Diag.Ok);
+  ASSERT(Bytes.Prefix(text, used, shown) & (Text.DecodeField(text, shown, value, at) = 0));
+  ASSERT(C.PrintLine(Text.FromInt(size) + " bytes: " + value) = IO.Ok)
+END Show;
+
+PROCEDURE Read;
+VAR r: CBOR.Reader; limits: CBOR.Limits; ev: CBOR.Event; live, part: Bytes.Range;
+    doc: D.Doc; nodes: ARRAY 8 OF D.Node; root, born: D.Ref; node: D.Node;
+    key: ARRAY 16 OF BYTE; status, year, used, i: INTEGER; same: BOOLEAN;
+BEGIN
+  CBOR.Defaults(limits);
+  ASSERT(CBOR.Reset(r, limits) & D.Begin(doc, nodes, D.Borrowed));
+  live.start := 0; live.count := size;
+  status := CBOR.Next(r, wire, live, TRUE, ev);
+  WHILE status = CBOR.Ready DO
+    ASSERT(D.Add(doc, nodes, wire, ev) = D.Ok);
+    status := CBOR.Next(r, wire, live, TRUE, ev)
+  END;
+  ASSERT((status = CBOR.End) & D.IsReady(doc) & (D.Root(doc, nodes, root) = D.Ok));
+
+  Put("born", key, part);
+  ASSERT(D.FindText(doc, nodes, wire, root, key, part, born) = D.Ok);
+  ASSERT((D.Get(doc, nodes, born, node) = D.Ok) & (node.kind = CBOR.Unsigned));
+  ASSERT(U.ToInteger(node.arg, year) & (year = 1815));
+  ASSERT(C.PrintLine("born: " + Text.FromInt(year)) = IO.Ok);
+
+  used := 0;
+  ASSERT(D.Write(doc, nodes, wire, root, copy, used) = D.Ok);
+  same := used = size;
+  FOR i := 0 TO size - 1 DO same := same & (copy[i] = wire[i]) END;
+  ASSERT(same);
+  ASSERT(C.PrintLine("written back: the same " + Text.FromInt(used) + " bytes") = IO.Ok)
+END Read;
 
 PROCEDURE main(): INTEGER;
-VAR wire, out: ARRAY 8 OF BYTE; scratch: ARRAY 1 OF BYTE;
-    r: C.Reader; limits: C.Limits; event: C.Event; live: Bytes.Range;
-    doc: D.Doc; nodes: ARRAY 4 OF D.Node; store: R.Store; root: D.Ref;
-    node: D.Node; arena: Arena.Handle; used, i, status: INTEGER;
 BEGIN
-  used := 0;
-  ASSERT(C.WriteArray(wire, used, 2) = C.Ok);
-  ASSERT(C.WriteInt(wire, used, 1) = C.Ok);
-  ASSERT(C.WriteInt(wire, used, 2) = C.Ok);
-  ASSERT((used = 3) & (wire[0] = 130) & (wire[1] = 1) & (wire[2] = 2));
-  ASSERT(Arena.Open(arena, 16) = Arena.Ok);
-  C.Defaults(limits); ASSERT(C.Reset(r, limits));
-  ASSERT(R.Begin(doc, nodes, store, arena, 8) = D.Ok);
-  FOR i := 0 TO 2 DO
-    scratch[0] := wire[i]; live.start := 0; live.count := 1;
-    status := C.Next(r, scratch, live, i = 2, event);
-    ASSERT((status = C.Ready) & (live.count = 0));
-    ASSERT(R.Add(doc, nodes, store, arena, scratch, event) = D.Ok)
-  END;
-  scratch[0] := 255; live.start := 0; live.count := 0;
-  ASSERT(C.Next(r, scratch, live, TRUE, event) = C.End);
-  ASSERT(D.Root(doc, nodes, root) = D.Ok);
-  used := 0; ASSERT(R.CopySpan(doc, nodes, store, arena, root, out, used) = D.Ok);
-  ASSERT((used = 3) & (out[0] = 130) & (out[1] = 1) & (out[2] = 2));
-  ASSERT(Arena.Reset(arena) = Arena.Ok);
-  ASSERT(R.Get(doc, nodes, store, arena, root, node) = D.Stale);
-  ASSERT(Arena.Release(arena) = Arena.Ok)
-RETURN 0 END main;
+  Write; Show; Read
+  RETURN 0
+END main;
 END Main.
 ```
 
-This writes `[1, 2]`, feeds each encoded byte separately to the reader,
-retains each event before reusing scratch, and verifies the retained span. It
-then resets the arena and checks stale access through `CBOR.Retained`. Build
-with `oberon build . -O --heap-stats -o demo` and run `./demo`. A successful
-run exits zero; inspect heap statistics for cleanup. Keep the generated lock,
-restore with `gritpack sync --frozen` and run `gritpack verify`.
+`oberon run` prints the map in diagnostic notation, the value it found, and
+that the document wrote back what was read:
 
-For a separately prepared local hub, append `--hub "$hub" --ca "$ca"` to
-both `gritpack add` and `gritpack sync --frozen`. The hub must serve both
-CBOR and its pinned stdlib dependency. Local fixture evidence does not
-establish public registry availability.
-
-## Reader and writer
-
-`CBOR.Next` reads a caller-owned live `Bytes.Range`. On `NeedMore`, keep the
-undecoded suffix, append more input and retry. Set `final` only at actual EOF.
-A `Ready` event borrows spans in the supplied buffer; copying event metadata
-alone does not preserve its bytes. Copy the bytes or add the event to a
-retained document before reusing that buffer. Parse failures are sticky:
-later calls return `InvalidState` until reset, and `CBOR.ErrorAt` reports the
-absolute byte offset. An invalid input range leaves progress unchanged; fix it
-and retry. An `InvalidState` caused by a mismatched keyed reader or scratch
-also leaves progress unchanged; use the matching state and retry. A deterministic reader uses `ResetKeyed` and
-`NextKeyed` with one matched `KeyCheck` and caller-owned scratch sized by
-`CBOR.KeyScratch(limits)`; keep the scratch and its contents across calls.
-
-The default bounded profile accepts definite integers, strings, arrays, maps,
-tags, false, true and null. `Strict` requires shortest heads and preferred
-bignums; `Deterministic` adds bytewise key ordering, uniqueness and preferred
-floats, while `LengthFirst` selects length-first ordering. `Full` permits
-indefinite lengths, floats and simple values; `Sequence` permits multiple
-roots. `RawText` disables UTF-8 validation. Limits bound depth, items, payload,
-root size and deterministic key bytes. Defaults are depth 32, 65,536 items,
-65,536 payload bytes, a 1 MiB root and 1,024 key bytes; maximum depth is 64.
-
-The reader and core writer can be used without a heap; this does not make all
-package modules heap-free. Floating-point values are represented as exact bit
-patterns. `AsUInt64`, `AsInt`, `AsDoubleBits` and `AsBool` inspect events;
-`ReadUInt64` and `WriteUInt64` handle full-width values. `CBOR.Diag` renders
-diagnostic notation using caller-owned storage.
-
-Each `CBOR.Write*` call commits its complete operation or leaves output and
-`used` unchanged on failure, including `NoSpace`. An array or tag operation
-writes its head; its children are separate calls. Ordinary writes require disjoint
-source and destination. The explicit `WriteBytesWithin`, `WriteTextWithin`,
-`WriteRawWithin` and `WriteBignumWithin` operations support overlap.
-
-## Documents and ownership
-
-`CBOR.Document` builds a bounded index in caller-owned nodes. Borrowed documents
-need the original bytes to remain in place. `CBOR.Retained` copies event bytes
-into a caller-owned `Arena` block reserved at Begin, allowing scratch to be
-reused; reserve enough for the entire root. Arena storage requires an
-allocating heap and must be reset or released by its owner. Retained operations
-use module-level key scratch and are not reentrant; serialize calls.
-
-A reference belongs to one document build. Pass the matching document, nodes,
-store and arena together. Retained access procedures detect retired arena
-storage and return `D.Stale`; raw `Document.Root` and `Document.Get` do not
-check arena lifetime. Retained maps with more than 256 pairs or text keys
-longer than 1024 bytes remain stored but are not indexed for lookup. Retained
-lookups copy candidate text keys from the arena; the fixed block reservation
-is not trimmed. The caller chooses storage and handles exhaustion.
-
-## Checking a source checkout
-
-Use the published Oberon 1.0.0+build-371 compiler, Bosun and Captain
-1.0.1+build-1029, Gritpack 1.2.91+build-1356 and the exact published stdlib
-1.0.0. Historical RC2 qualification and defect records are in the source
-checkout. The legacy differential suite also requires Python 3 and an external
-RFC 8949 text file (`CBOR_RFC8949`); it is development tooling, not a consumer
-dependency. Use one gated native unit at a time on Victus. Set `compiler`, `stdlib` and
-`rfc` to absolute paths to the published compiler, verified installed stdlib
-source tree and external RFC 8949 text. The RFC is not bundled. Use a fresh
-absolute scratch directory for each command:
-
-```sh
-bosun list --json
-bosun check
-bosun test compiler="$compiler" stdlib="$stdlib" rfc="$rfc" scratch="$(mktemp -d)" suite=contract profile=debug
-bosun test compiler="$compiler" stdlib="$stdlib" rfc="$rfc" scratch="$(mktemp -d)" suite=core profile=heap-free
+```text
+18 bytes: {"name": "Ada", "born": 1815}
+born: 1815
+written back: the same 18 bytes
 ```
 
-The `test` suites are `contract`, `customer`, `trace`, `wrong` and `core`.
-Use `debug` or `optimized`; `core` also supports `heap-free`. To plant a
-single defect in a disposable copy, use `bosun mutate` with the same arguments
-and `fault=FAULT`. The mappings are `reader-width` and `d5` to `trace`,
-`writer-exact` and `node-limit` to `core`, and `retained-stale` and `d4` to
-`customer`. Run clean and restored tests around each mutation; a build error
-is not detection.
-The trace and wrong-control tasks use Python and invoke the oracle with an
-explicit `--rfc` path. The wrong control expects exactly one designated
-mismatch; a missing tool or crash is not detection. The local stdlib source
-is verified before use. The scripts invoked by these tasks are source-checkout
-development tooling, not installed dependencies.
+## Reading
 
-### Staged installation check
-
-Run `bosun check` to produce `.bosun/cbor.capsule`. With a read-only loopback
-hub serving CBOR and the pinned stdlib, an absolute CA path, an absolute
-compiler path and an existing fresh absolute scratch directory, run each as a
-separate Victus gate unit with the same arguments:
-
-```sh
-bosun install compiler="$compiler" scratch="$scratch" hub="$hub" ca="$ca" path="$PATH"
-bosun restore compiler="$compiler" scratch="$scratch" hub="$hub" ca="$ca" path="$PATH"
+```oberon
+PROCEDURE Reset*(VAR r: Reader; limits: Limits): BOOLEAN;
+PROCEDURE Next*(VAR r: Reader; data: ARRAY OF BYTE; VAR remaining: Bytes.Range;
+                final: BOOLEAN; VAR ev: Event): INTEGER;
+PROCEDURE ErrorAt*(r: Reader): INTEGER;
+PROCEDURE Offset*(r: Reader): INTEGER;
+PROCEDURE Depth*(r: Reader): INTEGER;
 ```
 
-Install creates a consumer; restore copies its lock into a separate fresh
-consumer and uses empty caches. Both compare the capsule with the lock and
-installed files, run the README example with heap statistics and check zero
-live records. The local hub is prepared separately; neither task publishes.
+**`Reset`** starts a new stream with the `Limits` you give it, whatever the
+reader was doing. `ValidLimits` says whether it will take them; it returns FALSE
+and leaves the reader idle if not.
+
+**`Next`** reads one event from the bytes `data[remaining.start ..]`, of which
+there are `remaining.count`, and on `Ready` moves `remaining` past it. Set
+`final` when no more bytes follow them. It never returns part of an event:
+when a head or a string's bytes are not all there it returns `NeedMore` and
+changes nothing, so you move the unread bytes to the front, append more and
+call again. It returns `End` when the root is complete and nothing follows,
+and with `Sequence` when every item is. The reader keeps no reference to
+`data`.
+
+**`Event`** describes one head. `kind` is `Unsigned`, `Negative`, `ByteString`,
+`TextString`, `Array`, `Map`, `Tag`, `Boolean`, `Null`, `Undefined`, `Simple`,
+`Float` or `Break`. `arg` is its value, the n of -1-n, a length, a count, a tag
+number, a simple value or raw float bits, and `width` how many bytes held it.
+`indefinite` starts an indefinite string, array or map, and `chunk` is a piece
+of one. `depth` counts the items around it, `offset` is the position of its
+head in the stream and `size` its bytes with the payload. `head` and `payload`
+are ranges in `data`, valid until you move those bytes. `closed` counts the
+containers and tags it completed, and `complete` says it completed a root.
+
+`AsUInt64`, `AsInt`, `AsBool` and `AsDoubleBits` give an event's value, or
+FALSE for another kind; `AsInt` also refuses a value outside INTEGER. `Length`
+gives a definite string's length, or -1. `ReadUInt64` reads one complete
+unsigned integer in its shortest form straight from bytes, for a value up to
+2^64-1.
+
+`ErrorAt` gives the stream position of a failure, or -1. `Offset` gives the
+bytes read so far and `Depth` the items open after the last event.
+
+### Policies and limits
+
+`Limits` holds `depth`, the most arrays, maps, tags and indefinite strings open
+at once; `items`, the most events in one root; `payload`, the longest string or
+chunk; `root`, the most bytes in one root; `keys`, the longest map key under
+`Deterministic`; and `policy`, a set of these flags:
+
+| Flag | What it does |
+|---|---|
+| `Strict` | Requires the shortest head, and the integer form of a small bignum |
+| `Deterministic` | RFC 8949 section 4.2.1: `Strict`, the shortest exact float, definite lengths, and map keys in bytewise order without repeats |
+| `LengthFirst` | With `Deterministic`, shorter keys first (RFC 8949 section 4.2.3) |
+| `Indefinite` | Accepts indefinite lengths |
+| `Floats` | Accepts half, single and double floats |
+| `Simples` | Accepts undefined and the unassigned simple values |
+| `Sequence` | Accepts a CBOR sequence (RFC 8742): one root after another |
+| `RawText` | Does not check that text strings are UTF-8 |
+
+**`Defaults`** sets depth `DefaultDepth` (32), `DefaultItems` (65,536) events,
+`DefaultPayload` (65,536) bytes, a `DefaultRoot` (1 MiB) root and `DefaultKeys`
+(1,024) key bytes, and accepts definite integers, strings, arrays, maps, tags,
+false, true and null. **`Full`** adds indefinite lengths, floats and simple
+values, and **`Canonical`** the deterministic encoding. Change any field
+afterwards. Every limit is checked at the head that would go past it, before
+the reader waits for the bytes that head declares. `depth` can be at most
+`MaxDepth` (64), `items` and `root` at most `MaxItems` and `MaxRoot`, and
+`keys` at most `MaxKeys` (each 2^30).
+
+### Deterministic map keys
+
+Checking key order needs the earlier keys after you may have dropped the input,
+so a deterministic reader keeps them in an array of yours:
+
+```oberon
+PROCEDURE KeyScratch*(limits: Limits): INTEGER;
+PROCEDURE ResetKeyed*(VAR r: Reader; VAR k: KeyCheck; scratch: ARRAY OF BYTE;
+                      limits: Limits): BOOLEAN;
+PROCEDURE NextKeyed*(VAR r: Reader; VAR k: KeyCheck; VAR scratch: ARRAY OF BYTE;
+                     data: ARRAY OF BYTE; VAR remaining: Bytes.Range;
+                     final: BOOLEAN; VAR ev: Event): INTEGER;
+```
+
+`Reset` refuses `Deterministic` limits. `ResetKeyed` binds a `KeyCheck` and a
+`scratch` array of at least `KeyScratch(limits)` bytes, (depth + 1) * keys.
+Pass the same two, unchanged, to every `NextKeyed` call of the stream; it reads
+as `Next` does. `NextKeyed` with another `KeyCheck` or a scratch array of
+another length, and `Next` on a keyed reader, give `InvalidState` and change
+nothing. A different array of the same length cannot be detected.
+
+## Writing
+
+Every `Write` procedure appends one complete item, or its head, to
+`dst[used ..]` and moves `used` past it, or changes nothing and returns why:
+`NoSpace` when it does not fit, `InvalidRange` for a `used` or range outside
+its array, `InvalidArgument` for a value CBOR cannot hold, and `InvalidText`
+for text that is not UTF-8. Heads are always the shortest. When `NoSpace`
+comes back, write out `dst[0 .. used)`, set `used := 0` and call again.
+
+| Procedure | Writes |
+|---|---|
+| `WriteUInt64`, `WriteNegative`, `WriteInt` | An integer: 0 to 2^64-1, -1-n for n up to 2^64-1, or any INTEGER |
+| `WriteBytes`, `WriteText` | A definite byte or text string from `src[part]` |
+| `WriteArray`, `WriteMap`, `WriteTag` | The head of an array of count items, a map of pairs, or a tag; write what follows with more calls |
+| `WriteIndefinite`, `WriteBreak` | The start of an indefinite string, array or map (major type 2 to 5), and the break that ends it |
+| `WriteBool`, `WriteNull`, `WriteUndefined`, `WriteSimple` | false or true, null, undefined, or simple value 0 to 23 or 32 to 255 |
+| `WriteDoubleBits`, `WriteFloatBits` | Binary64 bits in the shortest exact width, or bits at a width of 2, 4 or 8 bytes |
+| `WriteBignum` | Tag 2 or 3 and a big-endian magnitude, or a plain integer when it fits in 8 bytes |
+| `WriteHead`, `WriteRaw`, `WriteEvent` | Any head of major type 0 to 6, bytes already encoded, or an event read from `data` |
+
+A source array must not share storage with `dst`; with shared storage the bytes
+written are unspecified. To encode bytes that are already in the output array,
+use `WriteBytesWithin`, `WriteTextWithin`, `WriteRawWithin` and
+`WriteBignumWithin`, which take a range of that array and may overlap what they
+write.
+
+To write a deterministic map, write the keys in order and check each:
+`BeginKeys` starts a map's `KeyOrder`, `BeginKey` marks where a key starts,
+and `EndKey` returns `Ok`, or `OutOfOrder` or `DuplicateKey` and takes the key
+back out of `dst`.
+
+## Documents
+
+`CBOR.Document` keeps one root item as nodes in an array of yours, for looking
+keys up and writing the item back.
+
+```oberon
+PROCEDURE Begin*(VAR d: Doc; VAR nodes: ARRAY OF Node; mode: INTEGER): BOOLEAN;
+PROCEDURE Add*(VAR d: Doc; VAR nodes: ARRAY OF Node; data: ARRAY OF BYTE; ev: CBOR.Event): INTEGER;
+```
+
+`Begin` starts a document in `nodes`, `Borrowed` or `Retained` (see below). In a
+`Borrowed` document the bytes stay in your array, which must keep the whole
+root in place: `Add` each event as `Next` gives it, from the same array. When
+the root is complete the document `IsReady`, and each map has been checked for
+a repeated integer or text key. `Count` gives the nodes used, and `Doc` shows
+its `mode`, the `base` of the root in your array and its `length` so far.
+
+`Root` gives a `Ref` to the root. `Get` copies a `Node`: its `kind`, `arg`,
+`width`, `indefinite` and `chunk` as in the event, its `parent`, `first` child
+and `next` sibling as node indexes (-1 for none), its `count` of children, its
+`span` and `payload` relative to the root, and `indexed`, true for a map whose
+keys are all integers or text. `Child`, `First` and `NextSibling` walk the
+tree; in a map keys and values alternate. `FindInt` and `FindText` give the
+value of a key in an indexed map. `Span` gives a node's exact original bytes in
+your array, and `Write` appends its shortest form to `dst`, all or nothing,
+keeping indefinite lengths.
+
+A `Ref` belongs to one build. `Clear` forgets the document, and `Begin` in the
+same nodes starts another; every older `Ref` is then refused with `Stale`, never
+followed. `Stamp` tells builds apart and `Check` says whether a `Ref` still
+names a node. `Complete` ends a build that another module checks itself, as
+`CBOR.Retained` does.
+
+A map of more than `MaxPairs` (256) pairs is kept but not checked for repeats:
+`Add` still succeeds, and its lookups give `NotIndexed`.
+
+### Retained documents
+
+```oberon
+PROCEDURE Begin*(VAR d: D.Doc; VAR nodes: ARRAY OF D.Node; VAR s: Store;
+                 VAR h: Arena.Handle; reserve: INTEGER): INTEGER;
+PROCEDURE Add*(VAR d: D.Doc; VAR nodes: ARRAY OF D.Node; s: Store; VAR h: Arena.Handle;
+               data: ARRAY OF BYTE; ev: CBOR.Event): INTEGER;
+```
+
+`CBOR.Retained` copies each event's bytes into one `Arena` block of `reserve`
+bytes, held in a `Store`, so you can reuse your input buffer while the
+document is built. Reserve room for the whole root. `Get`, `FindText` and
+`CopySpan`, which copies a node's original bytes out, take the store and the
+arena too, and give `Stale` once the arena is rewound, reset or released. A
+text key longer than `KeyBytes` (1,024) bytes leaves its map not indexed. Its
+procedures share copy buffers, so call them from one task at a time.
+
+## Diagnostic notation
+
+```oberon
+PROCEDURE Render*(data: ARRAY OF BYTE; part: Bytes.Range; limits: CBOR.Limits;
+                  VAR scratch: ARRAY OF BYTE;
+                  VAR dst: ARRAY OF BYTE; VAR used: INTEGER; VAR errorAt: INTEGER): INTEGER;
+```
+
+`CBOR.Diag.Render` writes the items of `data[part]` as RFC 8949 section 8
+diagnostic notation to `dst` from `used`, and returns `Ok`, the reader's
+failure with `errorAt`, or `NoSpace`. It shows the encoding: `[_ ...]` for an
+indefinite array, `h'...'` for bytes, `1(...)` for a tag and floats as the
+shortest decimal that reads back the same. Under `Deterministic` limits,
+`scratch` must have `KeyScratch(limits)` bytes; otherwise any array will do.
+
+## What can go wrong
+
+The reader names what it found and where: `ErrorAt` gives the position of
+the head. After any of these, every call returns `InvalidState` until `Reset`.
+
+| Status | What was found there |
+|---|---|
+| `Truncated` | The input ends inside an item, and `final` was set |
+| `Malformed` | Bytes that are not CBOR (RFC 8949 Appendix F) |
+| `Unsupported` | CBOR that the policy does not accept |
+| `TooLarge` | A string, root or key longer than you allow |
+| `TooDeep` | More items open at once than you allow |
+| `TooMany` | More events, or a longer array or map, than you allow |
+| `InvalidText` | A text string that is not UTF-8 |
+| `NotMinimal` | A longer head or float than needed, under `Strict` |
+| `OutOfOrder`, `DuplicateKey` | Map keys out of order, or repeated, under `Deterministic` |
+| `Trailing` | Bytes after the root, without `Sequence` |
+
+`NeedMore` is not an error. `InvalidRange` means `remaining` does not lie in
+`data`, and `InvalidState` that the reader was not started; neither changes
+anything. `WrongType` comes from `ReadUInt64` for another kind of item. `Ok`
+and `Ready` are the same success value.
+
+Documents add their own statuses: `Missing` for no such key or child, `Stale`
+for a `Ref` of another build, `NodesFull` when `nodes` is full, `StorageFull`
+when the root outgrows its reserve, `NotIndexed` and `NotMap` for a lookup in a
+map that cannot be searched or in something else, `Moved` when borrowed bytes
+are no longer where they were, and `TooManyPairs`. `DuplicateKey`,
+`InvalidState` and `InvalidRange` have the values of `CBOR`'s. A failed
+document refuses everything until `Begin`.
+
+## Limits
+
+What you put in `Limits` bounds what a reader accepts, and your arrays bound
+what is read and written. Every other number in the library comes from RFC 8949
+or IEEE 754, or is one of those listed above; [LIMITS.md](LIMITS.md) gives the
+reason for each.
+
+## Running the tests
+
+With Oberon installed as above:
+
+```sh
+git clone https://github.com/frogfishio/oberon-cbor
+cd oberon-cbor
+gritpack sync
+oberon run --member tests/core
+oberon run --member tests/contract
+oberon run --member tests/customer
+```
+
+`tests/core` prints nothing and exits with 0 when every test passed; the others
+end with `all checks passed`. A failure names the line that failed.
+
+`tests/trace` is compared with an independent decoder written in Python, on
+1,689 inputs that include the examples of RFC 8949. It needs Python 3 and the
+RFC's text:
+
+```sh
+oberon build --member tests/trace -o trace
+curl -fsSL -o rfc8949.txt https://www.rfc-editor.org/rfc/rfc8949.txt
+python3 tests/run.py --runner "$PWD/trace" --rfc rfc8949.txt
+```
+
+## Learn more
+
+- [oberonlang.org](https://oberonlang.org) teaches the language and has its reference.
+- [gritpack.org](https://gritpack.org/install/) explains the package manager.
+- [RFC 8949](https://www.rfc-editor.org/rfc/rfc8949) defines CBOR.
+
+## Licence
+
+[MIT](LICENSE). Copyright (c) 2026 Alexander R. Croft. Published by Frogfish LLC.

@@ -1,27 +1,23 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Read and write CBOR (RFC 8949) without allocating: a resumable event
+    reader, an all-or-nothing writer and ordered map keys. *)
 MODULE CBOR;
-(* Bounded, heap-free CBOR (RFC 8949) reader and writer.
-
-   The reader is a resumable pull cursor: Next returns one event per call
+(* The reader is a resumable pull cursor: Next returns one event per call
    from a borrowed byte array and a live Bytes.Range. It never allocates,
    never retains the array and never returns part of an event: when the
    head or a definite string payload is incomplete it returns NeedMore and
    changes nothing, so the caller can compact the unread suffix, append
    more input and call again. Every limit is checked before waiting for a
-   declared size. The contract, statuses and check order are specified in
-   docs/CONTRACT.md; the independent oracle in tests/oracle follows it.
+   declared size.
 
    Storage. An ordinary Reader holds only the parse state (a frame per
    nesting level). Deterministic key checking needs the encoded bytes of
    earlier keys, because the caller may discard input after each event:
    that state lives in a separate KeyCheck record and a scratch array the
    caller sizes (KeyScratch(limits) bytes) and passes to every NextKeyed
-   call. Readers that do not check key order pay nothing for it
-   (docs/READER-MEMORY.md).
-
-   This file holds the shared vocabulary. Responsibilities are split into
-   parts: CBOR/Reader.ob (events), CBOR/Values.ob (argument and float
-   access), CBOR/Writer.ob (encoder), CBOR/Keys.ob (ordered map keys). *)
-IMPORT Bytes;
+   call. Readers that do not check key order pay nothing for it. *)
+IMPORT Bytes, Binary, Bits, Buf, U := Bits.U64, UTF8 := Text.UTF8;
 
 CONST
   (* Statuses. Ok and Ready are the same success value. *)
@@ -66,39 +62,53 @@ CONST
   MaxRoot* = 1073741824;
   MaxKeys* = 1073741824; (* largest Limits.keys *)
 
-  (* The bounded profile of TODO.md. *)
+  (* What Defaults starts from; every field of Limits is yours to change.
+     LIMITS.md#defaults *)
   DefaultDepth* = 32; DefaultItems* = 65536; DefaultPayload* = 65536;
   DefaultRoot* = 1048576; DefaultKeys* = 1024;
 
   (* Reader states. *)
   Idle = 0; Running = 1; Failed = 2;
 
+  Implicit = 4503599627370496; (* 2^52, the hidden bit of a binary64. LIMITS.md#ieee-754 *)
+
 TYPE
+  (** What a reader accepts. depth: open arrays, maps, tags and indefinite
+      strings at once. items: events in one root, breaks not counted.
+      payload: bytes in one definite string or chunk. root: encoded bytes
+      of one root item. keys: encoded bytes of one map key, checked only
+      under Deterministic. policy: a set of the policy flags. *)
   Limits* = RECORD
-    depth*: INTEGER;    (* open arrays, maps, tags and indefinite strings *)
-    items*: INTEGER;    (* events per root, break excluded *)
-    payload*: INTEGER;  (* bytes in one definite string or chunk *)
-    root*: INTEGER;     (* encoded bytes in one root item *)
-    keys*: INTEGER;     (* encoded bytes in one deterministic map key *)
+    depth*: INTEGER;
+    items*: INTEGER;
+    payload*: INTEGER;
+    root*: INTEGER;
+    keys*: INTEGER;
     policy*: SET
   END;
 
-  (* One head and, for a definite string or chunk, its payload. Ranges are
-     coordinates in the array passed to that Next call and are valid only
-     until the caller moves or overwrites those bytes. *)
+  (** One head and, for a definite string or chunk, its payload. kind is
+      an event kind. arg is the value, the n of -1-n, a length, a count, a
+      tag number, a simple value or raw float bits. width: argument bytes
+      0, 1, 2, 4 or 8 (floats 2, 4 or 8). indefinite: an indefinite string,
+      array or map starts. chunk: a definite chunk of an indefinite string.
+      depth: enclosing open items, 0 for a root. offset: the stream offset
+      of the head. size: head and payload bytes. head and payload are
+      coordinates in the array passed to that Next call, valid until the
+      caller moves or overwrites those bytes. closed: containers and tags
+      this event completed. complete: this event completes a root item. *)
   Event* = RECORD
     kind*: INTEGER;
-    arg*: UINT64;       (* value, raw n of -1-n, length, count, tag number,
-                           simple value or raw float bits *)
-    width*: INTEGER;    (* argument bytes 0, 1, 2, 4 or 8 (floats 2, 4, 8) *)
-    indefinite*: BOOLEAN;  (* indefinite string, array or map start *)
-    chunk*: BOOLEAN;    (* a definite chunk of an indefinite string *)
-    depth*: INTEGER;    (* enclosing open items; 0 for a root *)
-    offset*: INTEGER;   (* stream offset of the head *)
-    size*: INTEGER;     (* head plus payload bytes *)
+    arg*: UINT64;
+    width*: INTEGER;
+    indefinite*: BOOLEAN;
+    chunk*: BOOLEAN;
+    depth*: INTEGER;
+    offset*: INTEGER;
+    size*: INTEGER;
     head*, payload*: Bytes.Range;
-    closed*: INTEGER;   (* containers and tags completed by this event *)
-    complete*: BOOLEAN  (* this event completes a root item *)
+    closed*: INTEGER;
+    complete*: BOOLEAN
   END;
 
   Frame = RECORD
@@ -107,20 +117,22 @@ TYPE
     bignum: BOOLEAN       (* a tag 2 or 3: its content is a bignum *)
   END;
 
-  (* Key capture for one open map (see Reader.ob). *)
+  (* Key capture for one open map. *)
   KeyLevel = RECORD
     keyMode: BOOLEAN;
     keyStart, keyOffset, base, prevStart, prevLen: INTEGER
   END;
 
-  (* Deterministic key-order state of one reader: bound to it by ResetKeyed
-     and passed with the same scratch array to every NextKeyed call. *)
+  (** The deterministic key-order state of one reader. ResetKeyed binds it
+      to the reader; pass it with the same scratch array to every
+      NextKeyed call. *)
   KeyCheck* = RECORD
     levels: ARRAY MaxDepth OF KeyLevel;
     capTop, capDepth, capBase, capOffset: INTEGER;
     size, serial: INTEGER   (* bound scratch length; pairing with the reader *)
   END;
 
+  (** One stream being read. Reset or ResetKeyed starts it. *)
   Reader* = RECORD
     limits: Limits;
     state, depth, items, consumed, rootStart, errorAt: INTEGER;
@@ -132,6 +144,12 @@ TYPE
     frames: ARRAY MaxDepth OF Frame
   END;
 
+  (** The keys of one map being written, each checked against the one
+      before it while both are still in the output array. *)
+  KeyOrder* = RECORD
+    prev: Bytes.Range; start: INTEGER; has, open, lengthFirst: BOOLEAN
+  END;
+
 VAR
   serials: INTEGER;     (* last serial given to a reader and its KeyCheck *)
   (* Passed by Next for readers without Deterministic, which never read or
@@ -139,8 +157,8 @@ VAR
   unkeyed: KeyCheck;
   noKeys: ARRAY 1 OF BYTE;
 
-(* The bounded profile: definite lengths only; integers, strings, arrays,
-   maps, tags, false, true and null; no floats; any head width accepted. *)
+(** The bounded profile: definite lengths only; integers, strings, arrays,
+    maps, tags, false, true and null; no floats; any head width accepted. *)
 PROCEDURE Defaults*(VAR limits: Limits);
 BEGIN
   limits.depth := DefaultDepth; limits.items := DefaultItems;
@@ -148,19 +166,20 @@ BEGIN
   limits.keys := DefaultKeys; limits.policy := {}
 END Defaults;
 
-(* Every well-formed item within the default limits (RFC 8949 generic
-   decoder, like the C library's validator without flags). *)
+(** Every well-formed item within the default limits: Defaults with
+    indefinite lengths, floats and simple values. *)
 PROCEDURE Full*(VAR limits: Limits);
 BEGIN
   Defaults(limits); limits.policy := {Indefinite, Floats, Simples}
 END Full;
 
-(* RFC 8949 4.2.1 core deterministic encoding. *)
+(** RFC 8949 4.2.1 core deterministic encoding within the default limits. *)
 PROCEDURE Canonical*(VAR limits: Limits);
 BEGIN
   Defaults(limits); limits.policy := {Strict, Deterministic, Floats, Simples}
 END Canonical;
 
+(** Whether a reader can be started with these limits. *)
 PROCEDURE ValidLimits*(limits: Limits): BOOLEAN;
 VAR ok: BOOLEAN;
 BEGIN
@@ -176,9 +195,9 @@ BEGIN
   RETURN ok
 END ValidLimits;
 
-(* Scratch bytes NextKeyed needs for these limits: the previous key of every
-   open map and the key being read, (depth + 1) * keys; 0 without
-   Deterministic. Valid limits only. *)
+(** Scratch bytes NextKeyed needs for these limits: the previous key of
+    every open map and the key being read, (depth + 1) * keys; 0 without
+    Deterministic. Valid limits only. *)
 PROCEDURE KeyScratch*(limits: Limits): INTEGER;
 VAR n: INTEGER;
 BEGIN
@@ -194,9 +213,9 @@ BEGIN
   r.consumed := 0; r.level := 0; r.rootStart := 0; r.errorAt := -1; r.rootDone := FALSE
 END Start;
 
-(* Start a new stream read with Next. Limits with Deterministic need key
-   storage: they give FALSE here (use ResetKeyed). FALSE leaves the reader
-   idle. *)
+(** Start a new stream read with Next. Limits with Deterministic need key
+    storage: they give FALSE here (use ResetKeyed). FALSE leaves the reader
+    idle. *)
 PROCEDURE Reset*(VAR r: Reader; limits: Limits): BOOLEAN;
 VAR ok: BOOLEAN;
 BEGIN
@@ -205,12 +224,12 @@ BEGIN
   RETURN ok
 END Reset;
 
-(* Start a new stream read with NextKeyed, binding k and a scratch array of
-   at least KeyScratch(limits) bytes. Every NextKeyed call of this stream
-   must pass the same k and the same scratch array, unchanged in between:
-   the language cannot hold a reference to the caller's array
-   (DX.md CBOR-M2), so a different array of the same length is not
-   detected. FALSE leaves the reader idle. *)
+(** Start a new stream read with NextKeyed, binding k and a scratch array of
+    at least KeyScratch(limits) bytes. Every NextKeyed call of this stream
+    must pass the same k and the same scratch array, unchanged in between.
+    A module cannot keep a reference to the caller's array, so a different
+    array of the same length is not detected. FALSE leaves the reader
+    idle. *)
 PROCEDURE ResetKeyed*(VAR r: Reader; VAR k: KeyCheck; scratch: ARRAY OF BYTE;
                       limits: Limits): BOOLEAN;
 VAR ok: BOOLEAN;
@@ -225,16 +244,957 @@ BEGIN
   RETURN ok
 END ResetKeyed;
 
-(* Stream offset of the last failure, or -1. *)
+(** Stream offset of the last failure, or -1. *)
 PROCEDURE ErrorAt*(r: Reader): INTEGER;
 BEGIN RETURN r.errorAt END ErrorAt;
 
-(* Bytes consumed from the stream so far. *)
+(** Bytes consumed from the stream so far. *)
 PROCEDURE Offset*(r: Reader): INTEGER;
 BEGIN RETURN r.consumed END Offset;
 
-(* Open items (arrays, maps, tags, indefinite strings). *)
+(** Open items (arrays, maps, tags, indefinite strings). *)
 PROCEDURE Depth*(r: Reader): INTEGER;
 BEGIN RETURN r.level END Depth;
+
+(* Emitting a deterministic map from keys the caller supplies already
+   sorted. Each key is compared with the previous key, which is still in
+   the same output array, so one adjacent comparison per key is enough
+   (Bytes.CompareRange). Sorting unsorted keys is a different operation. *)
+
+(** Start checking the keys of one map, in bytewise order, or shorter keys
+    first when lengthFirst is set (RFC 8949 4.2.3). *)
+PROCEDURE BeginKeys*(VAR k: KeyOrder; lengthFirst: BOOLEAN);
+BEGIN
+  k.has := FALSE; k.open := FALSE; k.lengthFirst := lengthFirst; k.start := 0
+END BeginKeys;
+
+(** The next key's encoding starts at used. *)
+PROCEDURE BeginKey*(VAR k: KeyOrder; used: INTEGER);
+BEGIN k.start := used; k.open := TRUE END BeginKey;
+
+(** The key written since BeginKey ends at used. Ok if it follows the
+    previous key. OutOfOrder or DuplicateKey remove the key from dst (used
+    returns to the key's start). InvalidState without BeginKey. *)
+PROCEDURE EndKey*(VAR k: KeyOrder; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR status, order: INTEGER; cur: Bytes.Range; ok: BOOLEAN;
+BEGIN
+  IF ~k.open OR (k.start > used) OR ~Bytes.ValidRange(LEN(dst), k.start, used - k.start) THEN
+    status := InvalidState
+  ELSE
+    cur.start := k.start; cur.count := used - k.start; status := Ok;
+    IF k.has THEN
+      IF k.lengthFirst & (k.prev.count # cur.count) THEN
+        IF k.prev.count < cur.count THEN order := -1 ELSE order := 1 END
+      ELSE ok := Bytes.CompareRange(dst, k.prev, dst, cur, order); ASSERT(ok)
+      END;
+      IF order = 0 THEN status := DuplicateKey ELSIF order > 0 THEN status := OutOfOrder END
+    END;
+    IF status = Ok THEN k.prev := cur; k.has := TRUE
+    ELSE ok := Buf.Truncate(dst, used, k.start); ASSERT(ok)
+    END;
+    k.open := FALSE
+  END
+  RETURN status
+END EndKey;
+
+(* Floats are handled as raw IEEE 754 bit patterns, never as REAL: the
+   event carries the half, single or double bits in arg, AsDoubleBits
+   widens them to binary64 bits exactly (NaN payloads and signalling bits
+   kept) and the writer chooses the shortest exact width from binary64
+   bits. The formats are IEEE 754 binary16, binary32 and binary64, which
+   RFC 8949 3.3 names. LIMITS.md#ieee-754 *)
+
+PROCEDURE BitLength(m: INTEGER): INTEGER;
+BEGIN RETURN 64 - Bits.LeadingZeros(m) END BitLength;
+
+(* Can the binary64 pattern w be stored exactly, NaN payload included, in a
+   binary format with ebits exponent and fbits fraction bits?
+   LIMITS.md#ieee-754 *)
+PROCEDURE Fits(w, ebits, fbits: INTEGER): BOOLEAN;
+VAR exp, frac, m, e, len, p, bias: INTEGER; ok: BOOLEAN;
+BEGIN
+  exp := ASR(w, 52) MOD 2048; frac := w MOD Implicit;
+  IF exp = 2047 THEN ok := frac MOD LSL(1, 52 - fbits) = 0
+  ELSIF (exp = 0) & (frac = 0) THEN ok := TRUE
+  ELSE
+    IF exp = 0 THEN m := frac; e := -1074 ELSE m := frac + Implicit; e := exp - 1075 END;
+    WHILE ~ODD(m) DO m := m DIV 2; INC(e) END;
+    len := BitLength(m); p := fbits + 1; bias := LSL(1, ebits - 1) - 1;
+    ok := (len <= p) & (e >= 1 - bias - (p - 1)) & (e + len - 1 <= bias)
+  END
+  RETURN ok
+END Fits;
+
+(* Raw half (width 2) or single (width 4) bits widened to binary64 bits.
+   LIMITS.md#ieee-754 *)
+PROCEDURE Widen(width, bits: INTEGER): INTEGER;
+VAR ebits, fbits, sign, exp, frac, bias, e64, f64, len, w: INTEGER;
+BEGIN
+  IF width = 8 THEN w := bits
+  ELSE
+    IF width = 2 THEN ebits := 5; fbits := 10 ELSE ebits := 8; fbits := 23 END;
+    sign := ASR(bits, ebits + fbits) MOD 2;
+    exp := ASR(bits, fbits) MOD LSL(1, ebits); frac := bits MOD LSL(1, fbits);
+    bias := LSL(1, ebits - 1) - 1;
+    IF exp = LSL(1, ebits) - 1 THEN e64 := 2047; f64 := LSL(frac, 52 - fbits)
+    ELSIF (exp = 0) & (frac = 0) THEN e64 := 0; f64 := 0
+    ELSIF exp = 0 THEN
+      len := BitLength(frac);
+      e64 := len - bias - fbits + 1023;
+      f64 := LSL(frac - LSL(1, len - 1), 53 - len)
+    ELSE e64 := exp - bias + 1023; f64 := LSL(frac, 52 - fbits)
+    END;
+    w := LSL(e64, 52) + f64;
+    IF sign = 1 THEN w := ORD(BITS(w) + {63}) END
+  END
+  RETURN w
+END Widen;
+
+(* The narrower pattern of binary64 bits w; requires Fits(w, ebits, fbits).
+   LIMITS.md#ieee-754 *)
+PROCEDURE Narrow(w, ebits, fbits: INTEGER): INTEGER;
+VAR exp, frac, m, e, len, lead, bias, f, shift, n: INTEGER;
+BEGIN
+  exp := ASR(w, 52) MOD 2048; frac := w MOD Implicit; bias := LSL(1, ebits - 1) - 1;
+  IF exp = 2047 THEN n := LSL(LSL(1, ebits) - 1, fbits) + ASR(frac, 52 - fbits)
+  ELSIF (exp = 0) & (frac = 0) THEN n := 0
+  ELSE
+    IF exp = 0 THEN m := frac; e := -1074 ELSE m := frac + Implicit; e := exp - 1075 END;
+    len := BitLength(m); lead := e + len - 1;
+    IF lead >= 1 - bias THEN
+      IF len > fbits + 1 THEN f := ASR(m, len - fbits - 1) ELSE f := LSL(m, fbits + 1 - len) END;
+      n := LSL(lead + bias, fbits) + f MOD LSL(1, fbits)
+    ELSE
+      shift := e - (1 - bias - fbits);
+      IF shift >= 0 THEN n := LSL(m, shift) ELSE n := ASR(m, -shift) END
+    END
+  END;
+  IF w < 0 THEN n := n + LSL(1, ebits + fbits) END
+  RETURN n
+END Narrow;
+
+(* Raw float bits of the given width in their preferred (shortest exact)
+   width: RFC 8949 4.1, including NaN payloads. LIMITS.md#ieee-754 *)
+PROCEDURE PreferredFloat(width: INTEGER; bits: UINT64): BOOLEAN;
+VAR w: INTEGER; ok: BOOLEAN;
+BEGIN
+  w := Widen(width, U.ToWord(bits));
+  IF width = 2 THEN ok := TRUE
+  ELSIF width = 4 THEN ok := ~Fits(w, 5, 10)
+  ELSE ok := ~Fits(w, 5, 10) & ~Fits(w, 8, 23)
+  END
+  RETURN ok
+END PreferredFloat;
+
+(* The resumable event reader. Check order:
+    1 reserved additional information         Malformed
+    2 chunk of the wrong kind in a string      Malformed
+    3 additional information 31               Malformed / Unsupported
+    4 head incomplete                          NeedMore / Truncated
+    5 two-byte simple value below 32           Malformed
+    6 float or simple value outside policy     Unsupported
+    7 head (or float) not shortest; under Strict a definite byte string
+      directly inside tag 2 or 3 of at most 8 bytes (RFC 8949 3.4.3:
+      the integer form is preferred)          NotMinimal
+    8 nesting                                  TooDeep
+    9 events and declared members              TooMany
+   10 declared payload or root size            TooLarge
+   11 payload incomplete                       NeedMore / Truncated
+   12 text not UTF-8; under Strict a bignum byte string with a leading
+      zero byte                                InvalidText / NotMinimal
+   13 root size and key budget                 TooLarge
+   14 deliver the event; a completed deterministic key is then compared
+      with the previous key of its map         OutOfOrder / DuplicateKey
+   A failed reader returns InvalidState until Reset. NeedMore and
+   InvalidRange change nothing.
+
+   Budgets are compared as what is left of them, never as a sum, so no
+   declared length can overflow the arithmetic.
+
+   Deterministic key checking keeps the encoded bytes of the previous key
+   of every open map, and of the key being read, in the caller's scratch
+   array (NextKeyed); the per-map bookkeeping is in KeyCheck. A map's
+   previous key sits at the map's base; the current key accumulates above
+   it. Keys nested inside an outer key are already part of the outer key's
+   captured bytes, so they are compared in place and never moved. *)
+
+(* Argument bytes of additional information ai. LIMITS.md#rfc-8949-head *)
+PROCEDURE WidthOf(ai: INTEGER): INTEGER;
+VAR w: INTEGER;
+BEGIN
+  IF ai < 24 THEN w := 0 ELSIF ai = 24 THEN w := 1 ELSIF ai = 25 THEN w := 2
+  ELSIF ai = 26 THEN w := 4 ELSIF ai = 27 THEN w := 8 ELSE w := 0 END
+  RETURN w
+END WidthOf;
+
+(* The argument at data[p] (the head byte) of the given width; the caller
+   has checked that 1 + width bytes are live. *)
+PROCEDURE Argument(data: ARRAY OF BYTE; p, ai, width: INTEGER): UINT64;
+VAR r: Bytes.Range; v, status: INTEGER; u: UINT64;
+BEGIN
+  r.start := p + 1; r.count := width;
+  IF width = 0 THEN v := ai; status := Binary.Ready
+  ELSIF width = 1 THEN status := Binary.TakeU8(data, r, v)
+  ELSIF width = 2 THEN status := Binary.TakeU16BE(data, r, v)
+  ELSIF width = 4 THEN status := Binary.TakeU32BE(data, r, v)
+  ELSE status := Binary.TakeU64BE(data, r, u); v := U.ToWord(u)
+  END;
+  ASSERT(status = Binary.Ready)
+  RETURN U.FromWord(v)
+END Argument;
+
+(* Shortest head: an argument that fits a narrower field is not minimal.
+   LIMITS.md#rfc-8949-head *)
+PROCEDURE MinimalHead(width: INTEGER; arg: UINT64): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  IF width = 0 THEN ok := TRUE
+  ELSIF width = 1 THEN ok := arg >= U.FromWord(24)
+  ELSIF width = 2 THEN ok := arg >= U.FromWord(256)
+  ELSIF width = 4 THEN ok := arg >= U.FromWord(65536)
+  ELSE ok := arg >= U.FromWord(4294967296)
+  END
+  RETURN ok
+END MinimalHead;
+
+(* Stop with status at stream offset; the reader is failed. *)
+PROCEDURE Fail(VAR r: Reader; status, offset: INTEGER): INTEGER;
+BEGIN
+  IF status # NeedMore THEN r.state := Failed; r.errorAt := offset END
+  RETURN status
+END Fail;
+
+PROCEDURE CompareKeys(lengthFirst: BOOLEAN; keys: ARRAY OF BYTE; a, alen, b, blen: INTEGER): INTEGER;
+VAR left, right: Bytes.Range; order: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF lengthFirst & (alen # blen) THEN
+    IF alen < blen THEN order := -1 ELSE order := 1 END
+  ELSE
+    left.start := a; left.count := alen; right.start := b; right.count := blen;
+    ok := Bytes.CompareRange(keys, left, keys, right, order);
+    ASSERT(ok)
+  END
+  RETURN order
+END CompareKeys;
+
+(* The key of the map at nesting level i has just completed. *)
+PROCEDURE FinishKey(VAR k: KeyCheck; VAR keys: ARRAY OF BYTE; lengthFirst: BOOLEAN; i: INTEGER): INTEGER;
+VAR status, len, order: INTEGER; ok: BOOLEAN;
+BEGIN
+  status := Ready;
+  len := k.capTop - k.levels[i].keyStart;
+  IF k.levels[i].prevLen >= 0 THEN
+    order := CompareKeys(lengthFirst, keys, k.levels[i].prevStart, k.levels[i].prevLen, k.levels[i].keyStart, len);
+    IF order = 0 THEN status := DuplicateKey ELSIF order > 0 THEN status := OutOfOrder END
+  END;
+  IF status = Ready THEN
+    k.levels[i].keyMode := FALSE; DEC(k.capDepth);
+    IF k.capDepth = 0 THEN
+      IF k.levels[i].keyStart # k.levels[i].base THEN
+        ok := Bytes.Move(keys, k.levels[i].keyStart, len, k.levels[i].base); ASSERT(ok)
+      END;
+      k.levels[i].prevStart := k.levels[i].base; k.levels[i].prevLen := len;
+      k.capTop := k.levels[i].base + len
+    ELSE k.levels[i].prevStart := k.levels[i].keyStart; k.levels[i].prevLen := len
+    END
+  END
+  RETURN status
+END FinishKey;
+
+(* An item just completed at the current depth: report key completion to a
+   deterministic map, close definite containers and tags that are now full
+   and mark a completed root. Counts closed containers in ev. *)
+PROCEDURE ItemDone(VAR r: Reader; VAR k: KeyCheck; VAR keys: ARRAY OF BYTE; VAR ev: Event): INTEGER;
+VAR status: INTEGER; done, det: BOOLEAN;
+BEGIN
+  status := Ready; done := FALSE; det := Deterministic IN r.limits.policy;
+  WHILE (status = Ready) & ~done DO
+    IF r.depth = 0 THEN ev.complete := TRUE; r.rootDone := TRUE; done := TRUE
+    ELSE
+      IF det & k.levels[r.depth - 1].keyMode & ODD(r.frames[r.depth - 1].started) THEN
+        status := FinishKey(k, keys, LengthFirst IN r.limits.policy, r.depth - 1)
+      END;
+      IF status = Ready THEN
+        IF ~r.frames[r.depth - 1].indefinite & (r.frames[r.depth - 1].left = 0) THEN
+          IF det & (r.frames[r.depth - 1].kind = Map) & (k.capDepth = 0) THEN
+            k.capTop := k.levels[r.depth - 1].base
+          END;
+          DEC(r.depth); INC(ev.closed)
+        ELSE done := TRUE
+        END
+      END
+    END
+  END
+  RETURN status
+END ItemDone;
+
+PROCEDURE Push(VAR r: Reader; VAR k: KeyCheck; kind: INTEGER; indefinite: BOOLEAN; left: INTEGER);
+BEGIN
+  r.frames[r.depth].kind := kind; r.frames[r.depth].indefinite := indefinite;
+  r.frames[r.depth].left := left; r.frames[r.depth].started := 0;
+  r.frames[r.depth].bignum := FALSE;
+  IF Deterministic IN r.limits.policy THEN
+    k.levels[r.depth].keyMode := FALSE; k.levels[r.depth].base := k.capTop;
+    k.levels[r.depth].prevLen := -1
+  END;
+  INC(r.depth)
+END Push;
+
+(* Read the next event. data holds the stream bytes from the reader's
+   current offset at remaining.start through remaining.count bytes. final
+   says that no bytes follow them. On Ready the event's bytes are consumed
+   from remaining. The major types, simple values and bignum tags are
+   RFC 8949's. LIMITS.md#rfc-8949-types LIMITS.md#rfc-8949-simple
+   LIMITS.md#rfc-8949-head LIMITS.md#rfc-8949-bignum *)
+PROCEDURE Step(VAR r: Reader; VAR k: KeyCheck; VAR keys: ARRAY OF BYTE;
+               data: ARRAY OF BYTE; VAR remaining: Bytes.Range;
+               final: BOOLEAN; VAR ev: Event): INTEGER;
+VAR status, p, avail, at, ib, major, ai, width, len, size, items, left,
+    rootStart, kind, top, errAt: INTEGER;
+    arg: UINT64; e: Event; ok, opens, isBreak, chunk, startsKey, capture: BOOLEAN;
+    pol: SET; part: Bytes.Range;
+BEGIN
+  status := Ready;
+  IF r.state # Running THEN status := InvalidState
+  ELSIF ~Bytes.ValidRange(LEN(data), remaining.start, remaining.count) THEN
+    status := InvalidRange
+  ELSE
+    pol := r.limits.policy; p := remaining.start; avail := remaining.count;
+    at := r.consumed; top := r.depth - 1;
+    IF (r.depth = 0) & r.rootDone & ~(Sequence IN pol) THEN
+      IF avail > 0 THEN status := Fail(r, Trailing, at)
+      ELSIF final THEN status := End
+      ELSE status := NeedMore
+      END
+    ELSIF avail = 0 THEN
+      IF ~final THEN status := NeedMore
+      ELSIF (r.depth = 0) & (r.rootDone OR (Sequence IN pol)) THEN status := End
+      ELSE status := Fail(r, Truncated, at)
+      END
+    ELSE
+      ib := data[p]; major := ib DIV 32; ai := ib MOD 32;
+      isBreak := (major = 7) & (ai = 31);
+      chunk := (top >= 0) & ((r.frames[top].kind = ByteString) OR (r.frames[top].kind = TextString))
+               & ~isBreak;
+      (* 1 - 3 *)
+      IF (ai >= 28) & (ai <= 30) THEN status := Fail(r, Malformed, at)
+      ELSIF chunk & ((major # r.frames[top].kind) OR (ai = 31)) THEN status := Fail(r, Malformed, at)
+      ELSIF ai = 31 THEN
+        IF (major <= 1) OR (major = 6) THEN status := Fail(r, Malformed, at)
+        ELSIF isBreak THEN
+          IF (top < 0) OR ~r.frames[top].indefinite
+             OR ((r.frames[top].kind = Map) & ODD(r.frames[top].started)) THEN
+            status := Fail(r, Malformed, at)
+          END
+        ELSIF ~(Indefinite IN pol) THEN status := Fail(r, Unsupported, at)
+        END
+      END;
+      IF status = Ready THEN
+        width := WidthOf(ai); size := 1 + width;
+        (* 4 *)
+        IF avail < size THEN
+          IF final THEN status := Fail(r, Truncated, at) ELSE status := NeedMore END
+        ELSE
+          IF ai = 31 THEN arg := U.FromWord(0) ELSE arg := Argument(data, p, ai, width) END;
+          kind := major;
+          IF major = 7 THEN
+            IF isBreak THEN kind := Break
+            ELSIF width >= 2 THEN kind := Float
+            ELSIF arg = U.FromWord(20) THEN kind := Boolean
+            ELSIF arg = U.FromWord(21) THEN kind := Boolean
+            ELSIF arg = U.FromWord(22) THEN kind := Null
+            ELSIF arg = U.FromWord(23) THEN kind := Undefined
+            ELSE kind := Simple
+            END;
+            (* 5, 6, 7 *)
+            IF (ai = 24) & (arg < U.FromWord(32)) THEN status := Fail(r, Malformed, at)
+            ELSIF kind = Float THEN
+              IF ~(Floats IN pol) THEN status := Fail(r, Unsupported, at)
+              ELSIF (Deterministic IN pol) & ~PreferredFloat(width, arg) THEN
+                status := Fail(r, NotMinimal, at)
+              END
+            ELSIF ((kind = Undefined) OR (kind = Simple)) & ~(Simples IN pol) THEN
+              status := Fail(r, Unsupported, at)
+            END
+          ELSIF (Strict IN pol) & (ai # 31) & ~MinimalHead(width, arg) THEN
+            status := Fail(r, NotMinimal, at)
+          ELSIF (Strict IN pol) & (major = 2) & (ai # 31) & (top >= 0) & r.frames[top].bignum
+                & (arg <= U.FromWord(8)) THEN
+            status := Fail(r, NotMinimal, at)
+          END
+        END
+      END;
+      IF status = Ready THEN
+        opens := (major >= 4) & (major <= 6) OR (ai = 31) & (major >= 2) & (major <= 5);
+        IF r.depth = 0 THEN items := 0; rootStart := at ELSE items := r.items; rootStart := r.rootStart END;
+        (* 8, 9 *)
+        IF opens & (r.depth >= r.limits.depth) THEN status := Fail(r, TooDeep, at)
+        ELSIF ~isBreak & (items >= r.limits.items) THEN status := Fail(r, TooMany, at)
+        ELSE
+          IF ~isBreak THEN INC(items) END;
+          left := r.limits.items - items;
+          IF (major = 4) & (ai # 31) & (arg > U.FromWord(left)) THEN status := Fail(r, TooMany, at)
+          ELSIF (major = 5) & (ai # 31) & (arg > U.FromWord(left DIV 2)) THEN status := Fail(r, TooMany, at)
+          END
+        END
+      END;
+      len := 0;
+      IF (status = Ready) & ((major = 2) OR (major = 3)) & (ai # 31) THEN
+        (* 10 - 12 *)
+        IF arg > U.FromWord(r.limits.payload) THEN status := Fail(r, TooLarge, at)
+        ELSE
+          len := U.ToWord(arg);
+          IF len > r.limits.root - (at - rootStart) - size THEN status := Fail(r, TooLarge, at)
+          ELSIF len > avail - size THEN
+            IF final THEN status := Fail(r, Truncated, at) ELSE status := NeedMore END
+          ELSIF (major = 3) & ~(RawText IN pol) THEN
+            part.start := p + size; part.count := len;
+            IF UTF8.Validate(data, part, errAt) # UTF8.Ok THEN status := Fail(r, InvalidText, at) END
+          ELSIF (Strict IN pol) & (major = 2) & (top >= 0) & r.frames[top].bignum & (data[p + size] = 0) THEN
+            status := Fail(r, NotMinimal, at)
+          END
+        END
+      END;
+      IF status = Ready THEN
+        size := size + len;
+        (* 13 *)
+        startsKey := (Deterministic IN pol) & (top >= 0) & ~isBreak & ~chunk
+                     & (r.frames[top].kind = Map) & ~ODD(r.frames[top].started);
+        capture := (Deterministic IN pol) & ((k.capDepth > 0) OR startsKey);
+        IF size > r.limits.root - (at - rootStart) THEN status := Fail(r, TooLarge, at)
+        ELSIF capture & (k.capDepth > 0) & (size > r.limits.keys - (k.capTop - k.capBase)) THEN
+          status := Fail(r, TooLarge, k.capOffset)
+        ELSIF capture & (k.capDepth = 0) & (size > r.limits.keys) THEN
+          status := Fail(r, TooLarge, at)
+        END
+      END;
+      IF status = Ready THEN
+        (* 14: commit *)
+        IF r.depth = 0 THEN r.rootStart := at; r.rootDone := FALSE END;
+        r.items := items;
+        e.kind := kind; e.arg := arg; e.width := width;
+        e.indefinite := (ai = 31) & ~isBreak; e.chunk := chunk;
+        e.depth := r.depth; e.offset := at; e.size := size;
+        e.head.start := p; e.head.count := 1 + width;
+        e.payload.start := p + 1 + width; e.payload.count := len;
+        e.closed := 0; e.complete := FALSE;
+        IF startsKey THEN
+          IF k.capDepth = 0 THEN k.capBase := k.capTop; k.capOffset := at END;
+          k.levels[top].keyMode := TRUE; k.levels[top].keyStart := k.capTop;
+          k.levels[top].keyOffset := at; INC(k.capDepth)
+        END;
+        IF capture THEN
+          ok := Bytes.Copy(data, p, size, keys, k.capTop); ASSERT(ok);
+          INC(k.capTop, size)
+        END;
+        IF isBreak THEN
+          (* no breaks under Deterministic: indefinite lengths are excluded *)
+          DEC(r.depth); e.closed := 1;
+          status := ItemDone(r, k, keys, e)
+        ELSE
+          IF (top >= 0) & ~chunk THEN
+            INC(r.frames[top].started);
+            IF ~r.frames[top].indefinite THEN DEC(r.frames[top].left) END
+          END;
+          IF opens THEN
+            IF major = 6 THEN
+              Push(r, k, Tag, FALSE, 1);
+              r.frames[r.depth - 1].bignum := (arg = U.FromWord(2)) OR (arg = U.FromWord(3))
+            ELSIF ai = 31 THEN Push(r, k, major, TRUE, 0)
+            ELSIF major = 4 THEN Push(r, k, Array, FALSE, U.ToWord(arg))
+            ELSE Push(r, k, Map, FALSE, 2 * U.ToWord(arg))
+            END;
+            IF ~r.frames[r.depth - 1].indefinite & (r.frames[r.depth - 1].left = 0) THEN
+              DEC(r.depth); INC(e.closed); status := ItemDone(r, k, keys, e)
+            END
+          ELSIF ~chunk THEN status := ItemDone(r, k, keys, e)
+          END
+        END;
+        IF status = Ready THEN
+          INC(remaining.start, size); DEC(remaining.count, size);
+          INC(r.consumed, size); r.level := r.depth; ev := e
+        ELSE status := Fail(r, status, k.levels[r.depth - 1].keyOffset)
+        END
+      END
+    END
+  END
+  RETURN status
+END Step;
+
+(** Read the next event. data holds the stream bytes from the reader's
+    current offset at remaining.start through remaining.count bytes. final
+    says that no bytes follow them. On Ready the event's bytes are consumed
+    from remaining. A reader started with ResetKeyed gives InvalidState:
+    read it with NextKeyed. *)
+PROCEDURE Next*(VAR r: Reader; data: ARRAY OF BYTE; VAR remaining: Bytes.Range;
+                final: BOOLEAN; VAR ev: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF r.keyed THEN status := InvalidState
+  ELSE
+    (* without Deterministic, Step never touches the key state *)
+    status := Step(r, unkeyed, noKeys, data, remaining, final, ev)
+  END
+  RETURN status
+END Next;
+
+(** Next for a reader started with ResetKeyed, with the KeyCheck and scratch
+    array bound there. A KeyCheck bound to another reader, or a scratch
+    array of another length, gives InvalidState and changes nothing. *)
+PROCEDURE NextKeyed*(VAR r: Reader; VAR k: KeyCheck; VAR scratch: ARRAY OF BYTE;
+                     data: ARRAY OF BYTE; VAR remaining: Bytes.Range;
+                     final: BOOLEAN; VAR ev: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~r.keyed OR (k.serial # r.serial) OR (LEN(scratch) # k.size) THEN status := InvalidState
+  ELSE status := Step(r, k, scratch, data, remaining, final, ev)
+  END
+  RETURN status
+END NextKeyed;
+
+(** The binary64 bits of a Float event, exactly. FALSE for other kinds. *)
+PROCEDURE AsDoubleBits*(ev: Event; VAR bits: UINT64): BOOLEAN;
+BEGIN
+  IF ev.kind = Float THEN bits := U.FromWord(Widen(ev.width, U.ToWord(ev.arg))) END
+  RETURN ev.kind = Float
+END AsDoubleBits;
+
+(** An unsigned event's value. FALSE for other kinds. *)
+PROCEDURE AsUInt64*(ev: Event; VAR value: UINT64): BOOLEAN;
+BEGIN
+  IF ev.kind = Unsigned THEN value := ev.arg END
+  RETURN ev.kind = Unsigned
+END AsUInt64;
+
+(** An unsigned or negative event's value as INTEGER. FALSE, with value
+    unchanged, for other kinds and for values outside INTEGER: unsigned
+    above 2^63-1 and negative below -2^63 (raw n above 2^63-1). *)
+PROCEDURE AsInt*(ev: Event; VAR value: INTEGER): BOOLEAN;
+VAR k: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := ((ev.kind = Unsigned) OR (ev.kind = Negative)) & U.ToInteger(ev.arg, k);
+  IF ok THEN
+    IF ev.kind = Unsigned THEN value := k ELSE value := -1 - k END
+  END
+  RETURN ok
+END AsInt;
+
+(** A Boolean event's value. FALSE for other kinds. *)
+PROCEDURE AsBool*(ev: Event; VAR value: BOOLEAN): BOOLEAN;
+BEGIN
+  IF ev.kind = Boolean THEN value := ev.arg = U.FromWord(21) END
+  RETURN ev.kind = Boolean
+END AsBool;
+
+(** A definite string event's payload length in bytes, or -1. *)
+PROCEDURE Length*(ev: Event): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := -1;
+  IF ((ev.kind = ByteString) OR (ev.kind = TextString)) & ~ev.indefinite THEN n := ev.payload.count END
+  RETURN n
+END Length;
+
+(** Read one complete, shortest-form unsigned integer item from remaining.
+    NeedMore leaves everything unchanged. WrongType for any other
+    well-formed head, Malformed for reserved or indefinite additional
+    information, NotMinimal for a longer head than necessary.
+    LIMITS.md#rfc-8949-head *)
+PROCEDURE ReadUInt64*(data: ARRAY OF BYTE; VAR remaining: Bytes.Range;
+                      VAR value: UINT64): INTEGER;
+VAR status, ib, major, ai, width: INTEGER; part: Bytes.Range; v: INTEGER; u: UINT64;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(data), remaining.start, remaining.count) THEN status := InvalidRange
+  ELSIF remaining.count = 0 THEN status := NeedMore
+  ELSE
+    ib := data[remaining.start]; major := ib DIV 32; ai := ib MOD 32;
+    IF (ai >= 28) & (ai <= 30) THEN status := Malformed
+    ELSIF major # 0 THEN status := WrongType
+    ELSIF ai = 31 THEN status := Malformed
+    ELSE
+      IF ai < 24 THEN width := 0 ELSIF ai = 24 THEN width := 1 ELSIF ai = 25 THEN width := 2
+      ELSIF ai = 26 THEN width := 4 ELSE width := 8 END;
+      part := remaining; part.start := part.start + 1; part.count := part.count - 1;
+      IF width = 0 THEN status := Binary.Ready; u := U.FromWord(ai)
+      ELSIF width = 1 THEN status := Binary.TakeU8(data, part, v); u := U.FromWord(v)
+      ELSIF width = 2 THEN status := Binary.TakeU16BE(data, part, v); u := U.FromWord(v)
+      ELSIF width = 4 THEN status := Binary.TakeU32BE(data, part, v); u := U.FromWord(v)
+      ELSE status := Binary.TakeU64BE(data, part, u)
+      END;
+      IF status = Binary.NeedMore THEN status := NeedMore
+      ELSIF ~MinimalHead(width, u) THEN status := NotMinimal
+      ELSE value := u; remaining := part; status := Ready
+      END
+    END
+  END
+  RETURN status
+END ReadUInt64;
+
+(* The writer. Every call appends one complete head (and payload) to
+   dst[0 .. used) or returns a failure with dst and used unchanged:
+   InvalidRange for an invalid used or part, NoSpace when the bytes do not
+   fit, InvalidArgument for values the encoding cannot represent and
+   InvalidText for text that is not UTF-8. Heads are always shortest.
+
+   Aliasing. A procedure that takes a source array (WriteBytes, WriteText,
+   WriteRaw, WriteBignum, WriteEvent) requires that src and dst do not
+   share storage. Structured value parameters are passed by reference,
+   and no module can tell that two parameters share storage, so the rule
+   is not checked: with shared storage the written bytes are unspecified
+   (no access outside dst; status as for distinct arrays). To encode bytes
+   that already lie in the destination array, use the ...Within forms:
+   their source is a range of dst itself, read whole before anything is
+   written, so any overlap with the bytes being written is allowed. *)
+
+(* Bytes in the shortest head for arg. LIMITS.md#rfc-8949-head *)
+PROCEDURE HeadSize(arg: UINT64): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF arg < U.FromWord(24) THEN n := 1
+  ELSIF arg < U.FromWord(256) THEN n := 2
+  ELSIF arg < U.FromWord(65536) THEN n := 3
+  ELSIF arg < U.FromWord(4294967296) THEN n := 5
+  ELSE n := 9
+  END
+  RETURN n
+END HeadSize;
+
+(* Store a head of the given size; space has been checked.
+   LIMITS.md#rfc-8949-head *)
+PROCEDURE PutHead(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; major: INTEGER;
+                  arg: UINT64; size: INTEGER);
+VAR ok: BOOLEAN; v: INTEGER;
+BEGIN
+  v := U.ToWord(arg);
+  IF size = 1 THEN ok := Binary.WriteU8(dst, used, major * 32 + v)
+  ELSIF size = 2 THEN ok := Binary.WriteU8(dst, used, major * 32 + 24) & Binary.WriteU8(dst, used, v)
+  ELSIF size = 3 THEN ok := Binary.WriteU8(dst, used, major * 32 + 25) & Binary.WriteU16BE(dst, used, v)
+  ELSIF size = 5 THEN ok := Binary.WriteU8(dst, used, major * 32 + 26) & Binary.WriteU32BE(dst, used, v)
+  ELSE ok := Binary.WriteU8(dst, used, major * 32 + 27) & Binary.WriteU64BE(dst, used, arg)
+  END;
+  ASSERT(ok)
+END PutHead;
+
+(* Check room for count more bytes after used. *)
+PROCEDURE Room(dst: ARRAY OF BYTE; used, count: INTEGER): INTEGER;
+VAR status, free: INTEGER;
+BEGIN
+  free := Buf.Available(dst, used);
+  IF free < 0 THEN status := InvalidRange
+  ELSIF free < count THEN status := NoSpace
+  ELSE status := Ok
+  END
+  RETURN status
+END Room;
+
+(** A head with major type 0 through 6 and the shortest argument field.
+    LIMITS.md#rfc-8949-types *)
+PROCEDURE WriteHead*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; major: INTEGER;
+                     arg: UINT64): INTEGER;
+VAR status, size: INTEGER;
+BEGIN
+  IF (major < 0) OR (major > 6) THEN status := InvalidArgument
+  ELSE
+    size := HeadSize(arg); status := Room(dst, used, size);
+    IF status = Ok THEN PutHead(dst, used, major, arg, size) END
+  END
+  RETURN status
+END WriteHead;
+
+(** An unsigned integer, 0 to 2^64-1. *)
+PROCEDURE WriteUInt64*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: UINT64): INTEGER;
+BEGIN RETURN WriteHead(dst, used, 0, value) END WriteUInt64;
+
+(** The integer -1 - n; n = 2^64-1 encodes -2^64. *)
+PROCEDURE WriteNegative*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; n: UINT64): INTEGER;
+BEGIN RETURN WriteHead(dst, used, 1, n) END WriteNegative;
+
+(** Any INTEGER, as an unsigned or a negative integer. *)
+PROCEDURE WriteInt*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF value >= 0 THEN status := WriteHead(dst, used, 0, U.FromWord(value))
+  ELSE status := WriteHead(dst, used, 1, U.FromWord(-1 - value))
+  END
+  RETURN status
+END WriteInt;
+
+PROCEDURE WriteString(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; major: INTEGER;
+                      src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR status, size, errorAt: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), part.start, part.count) THEN status := InvalidRange
+  ELSIF (major = 3) & (UTF8.Validate(src, part, errorAt) # UTF8.Ok) THEN status := InvalidText
+  ELSE
+    size := HeadSize(U.FromWord(part.count));
+    status := Room(dst, used, size + part.count);
+    IF status = Ok THEN
+      PutHead(dst, used, major, U.FromWord(part.count), size);
+      ok := Buf.AppendRange(dst, used, src, part); ASSERT(ok)
+    END
+  END
+  RETURN status
+END WriteString;
+
+(** A definite byte string holding src[part]. *)
+PROCEDURE WriteBytes*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER;
+                      src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+BEGIN RETURN WriteString(dst, used, 2, src, part) END WriteBytes;
+
+(** A definite text string holding src[part], which must be valid UTF-8
+    (InvalidText otherwise). *)
+PROCEDURE WriteText*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER;
+                     src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+BEGIN RETURN WriteString(dst, used, 3, src, part) END WriteText;
+
+(* The same with the payload taken from buf[part]: any range of buf,
+   including one that overlaps the bytes this call writes. *)
+PROCEDURE WriteStringWithin(VAR buf: ARRAY OF BYTE; VAR used: INTEGER; major: INTEGER;
+                            part: Bytes.Range): INTEGER;
+VAR status, size, errorAt: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(buf), part.start, part.count) THEN status := InvalidRange
+  ELSIF (major = 3) & (UTF8.Validate(buf, part, errorAt) # UTF8.Ok) THEN status := InvalidText
+  ELSE
+    size := HeadSize(U.FromWord(part.count));
+    status := Room(buf, used, size + part.count);
+    IF status = Ok THEN
+      (* payload first: Move reads the whole source before the head can
+         overwrite any of it *)
+      ok := Bytes.Move(buf, part.start, part.count, used + size); ASSERT(ok);
+      PutHead(buf, used, major, U.FromWord(part.count), size);
+      INC(used, part.count)
+    END
+  END
+  RETURN status
+END WriteStringWithin;
+
+(** WriteBytes with the payload taken from buf[part], which may overlap the
+    bytes this call writes. *)
+PROCEDURE WriteBytesWithin*(VAR buf: ARRAY OF BYTE; VAR used: INTEGER; part: Bytes.Range): INTEGER;
+BEGIN RETURN WriteStringWithin(buf, used, 2, part) END WriteBytesWithin;
+
+(** WriteText with the payload taken from buf[part], which may overlap the
+    bytes this call writes. *)
+PROCEDURE WriteTextWithin*(VAR buf: ARRAY OF BYTE; VAR used: INTEGER; part: Bytes.Range): INTEGER;
+BEGIN RETURN WriteStringWithin(buf, used, 3, part) END WriteTextWithin;
+
+PROCEDURE Count(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; major, n: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF n < 0 THEN status := InvalidArgument ELSE status := WriteHead(dst, used, major, U.FromWord(n)) END
+  RETURN status
+END Count;
+
+(** The head of a definite array of count items; write the items next. *)
+PROCEDURE WriteArray*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; count: INTEGER): INTEGER;
+BEGIN RETURN Count(dst, used, 4, count) END WriteArray;
+
+(** The head of a definite map; pairs is the number of key/value pairs that
+    follow. *)
+PROCEDURE WriteMap*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; pairs: INTEGER): INTEGER;
+BEGIN RETURN Count(dst, used, 5, pairs) END WriteMap;
+
+(** A tag; write the tagged item next. *)
+PROCEDURE WriteTag*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; tag: UINT64): INTEGER;
+BEGIN RETURN WriteHead(dst, used, 6, tag) END WriteTag;
+
+(** Simple values 0..23 and 32..255; 24..31 give InvalidArgument.
+    LIMITS.md#rfc-8949-simple *)
+PROCEDURE WriteSimple*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: INTEGER): INTEGER;
+VAR status: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF (value < 0) OR (value > 255) OR (value >= 24) & (value <= 31) THEN status := InvalidArgument
+  ELSIF value < 24 THEN
+    status := Room(dst, used, 1);
+    IF status = Ok THEN ok := Binary.WriteU8(dst, used, 0E0H + value) END
+  ELSE
+    status := Room(dst, used, 2);
+    IF status = Ok THEN ok := Binary.WriteU8(dst, used, 0F8H) & Binary.WriteU8(dst, used, value) END
+  END
+  RETURN status
+END WriteSimple;
+
+(** false or true. *)
+PROCEDURE WriteBool*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; value: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF value THEN status := WriteSimple(dst, used, 21) ELSE status := WriteSimple(dst, used, 20) END
+  RETURN status
+END WriteBool;
+
+(** null. *)
+PROCEDURE WriteNull*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+BEGIN RETURN WriteSimple(dst, used, 22) END WriteNull;
+
+(** undefined. *)
+PROCEDURE WriteUndefined*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+BEGIN RETURN WriteSimple(dst, used, 23) END WriteUndefined;
+
+(** Raw float bits at an explicit width (2, 4 or 8 bytes): the bits must
+    fit the width. LIMITS.md#ieee-754 *)
+PROCEDURE WriteFloatBits*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; width: INTEGER;
+                          bits: UINT64): INTEGER;
+VAR status: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF ~((width = 2) & (bits < U.FromWord(65536)) OR (width = 4) & (bits < U.FromWord(4294967296))
+       OR (width = 8)) THEN
+    status := InvalidArgument
+  ELSE
+    status := Room(dst, used, 1 + width);
+    IF status = Ok THEN
+      IF width = 2 THEN ok := Binary.WriteU8(dst, used, 0F9H) & Binary.WriteU16BE(dst, used, U.ToWord(bits))
+      ELSIF width = 4 THEN ok := Binary.WriteU8(dst, used, 0FAH) & Binary.WriteU32BE(dst, used, U.ToWord(bits))
+      ELSE ok := Binary.WriteU8(dst, used, 0FBH) & Binary.WriteU64BE(dst, used, bits)
+      END;
+      ASSERT(ok)
+    END
+  END
+  RETURN status
+END WriteFloatBits;
+
+(** Binary64 bits in their preferred serialization: the shortest of half,
+    single and double that keeps the value exactly, NaN payload included. *)
+PROCEDURE WriteDoubleBits*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; bits: UINT64): INTEGER;
+VAR w, status: INTEGER;
+BEGIN
+  w := U.ToWord(bits);
+  IF Fits(w, 5, 10) THEN status := WriteFloatBits(dst, used, 2, U.FromWord(Narrow(w, 5, 10)))
+  ELSIF Fits(w, 8, 23) THEN status := WriteFloatBits(dst, used, 4, U.FromWord(Narrow(w, 8, 23)))
+  ELSE status := WriteFloatBits(dst, used, 8, bits)
+  END
+  RETURN status
+END WriteDoubleBits;
+
+(** Start an indefinite byte string (2), text string (3), array (4) or map
+    (5); end it with WriteBreak. LIMITS.md#rfc-8949-types *)
+PROCEDURE WriteIndefinite*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; major: INTEGER): INTEGER;
+VAR status: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF (major < 2) OR (major > 5) THEN status := InvalidArgument
+  ELSE
+    status := Room(dst, used, 1);
+    IF status = Ok THEN ok := Binary.WriteU8(dst, used, major * 32 + 31) END
+  END
+  RETURN status
+END WriteIndefinite;
+
+(** The break that ends an indefinite item. *)
+PROCEDURE WriteBreak*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
+VAR status: INTEGER; ok: BOOLEAN;
+BEGIN
+  status := Room(dst, used, 1);
+  IF status = Ok THEN ok := Binary.WriteU8(dst, used, 0FFH) END
+  RETURN status
+END WriteBreak;
+
+(** Already encoded CBOR from src[part], copied verbatim and not checked. *)
+PROCEDURE WriteRaw*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER;
+                    src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR status: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), part.start, part.count) THEN status := InvalidRange
+  ELSE
+    status := Room(dst, used, part.count);
+    IF status = Ok THEN ok := Buf.AppendRange(dst, used, src, part); ASSERT(ok) END
+  END
+  RETURN status
+END WriteRaw;
+
+(** WriteRaw with the bytes taken from buf[part], which may overlap the
+    bytes this call writes. *)
+PROCEDURE WriteRawWithin*(VAR buf: ARRAY OF BYTE; VAR used: INTEGER; part: Bytes.Range): INTEGER;
+VAR status: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(buf), part.start, part.count) THEN status := InvalidRange
+  ELSE
+    status := Room(buf, used, part.count);
+    IF status = Ok THEN
+      ok := Bytes.Move(buf, part.start, part.count, used); ASSERT(ok); INC(used, part.count)
+    END
+  END
+  RETURN status
+END WriteRawWithin;
+
+(** A bignum (tag 2, or tag 3 for -1 - magnitude) in preferred
+    serialization: leading zero bytes of the big-endian magnitude src[part]
+    dropped, and a magnitude of at most eight bytes written as a plain
+    integer (RFC 8949 3.4.3). LIMITS.md#rfc-8949-bignum *)
+PROCEDURE WriteBignum*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; negative: BOOLEAN;
+                       src: ARRAY OF BYTE; part: Bytes.Range): INTEGER;
+VAR status, i, start, count, size, tag: INTEGER; u: UINT64; v: Bytes.Range;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(src), part.start, part.count) THEN status := InvalidRange
+  ELSE
+    start := part.start; count := part.count;
+    WHILE (count > 0) & (src[start] = 0) DO INC(start); DEC(count) END;
+    IF negative THEN tag := 3 ELSE tag := 2 END;
+    IF count <= 8 THEN
+      u := U.FromWord(0);
+      FOR i := start TO start + count - 1 DO
+        u := U.WrapAdd(U.WrapMultiply(u, U.FromWord(256)), U.FromWord(src[i]))
+      END;
+      status := WriteHead(dst, used, tag - 2, u)
+    ELSE
+      size := HeadSize(U.FromWord(count));
+      status := Room(dst, used, 1 + size + count);
+      IF status = Ok THEN
+        v.start := start; v.count := count;
+        status := WriteHead(dst, used, 6, U.FromWord(tag)); ASSERT(status = Ok);
+        status := WriteString(dst, used, 2, src, v); ASSERT(status = Ok)
+      END
+    END
+  END
+  RETURN status
+END WriteBignum;
+
+(** WriteBignum with the magnitude taken from buf[part], which may overlap
+    the bytes this call writes. LIMITS.md#rfc-8949-bignum *)
+PROCEDURE WriteBignumWithin*(VAR buf: ARRAY OF BYTE; VAR used: INTEGER; negative: BOOLEAN;
+                             part: Bytes.Range): INTEGER;
+VAR status, i, start, count, size, tag: INTEGER; u: UINT64; ok: BOOLEAN;
+BEGIN
+  IF ~Bytes.ValidRange(LEN(buf), part.start, part.count) THEN status := InvalidRange
+  ELSE
+    start := part.start; count := part.count;
+    WHILE (count > 0) & (buf[start] = 0) DO INC(start); DEC(count) END;
+    IF negative THEN tag := 3 ELSE tag := 2 END;
+    IF count <= 8 THEN
+      (* the value is read whole before the head is written *)
+      u := U.FromWord(0);
+      FOR i := start TO start + count - 1 DO
+        u := U.WrapAdd(U.WrapMultiply(u, U.FromWord(256)), U.FromWord(buf[i]))
+      END;
+      status := WriteHead(buf, used, tag - 2, u)
+    ELSE
+      size := HeadSize(U.FromWord(count));
+      status := Room(buf, used, 1 + size + count);
+      IF status = Ok THEN
+        ok := Bytes.Move(buf, start, count, used + 1 + size); ASSERT(ok);
+        PutHead(buf, used, 6, U.FromWord(tag), 1);
+        PutHead(buf, used, 2, U.FromWord(count), size);
+        INC(used, count)
+      END
+    END
+  END
+  RETURN status
+END WriteBignumWithin;
+
+(** Re-encode one reader event from the array it was read from: shortest
+    heads, the same float width and bits, payload copied. *)
+PROCEDURE WriteEvent*(VAR dst: ARRAY OF BYTE; VAR used: INTEGER;
+                      data: ARRAY OF BYTE; ev: Event): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ev.kind = Break THEN status := WriteBreak(dst, used)
+  ELSIF ev.indefinite THEN status := WriteIndefinite(dst, used, ev.kind)
+  ELSIF (ev.kind = ByteString) OR (ev.kind = TextString) THEN
+    status := WriteString(dst, used, ev.kind, data, ev.payload)
+  ELSIF ev.kind <= Tag THEN status := WriteHead(dst, used, ev.kind, ev.arg)
+  ELSIF ev.kind = Float THEN status := WriteFloatBits(dst, used, ev.width, ev.arg)
+  ELSE status := WriteSimple(dst, used, U.ToWord(ev.arg))
+  END
+  RETURN status
+END WriteEvent;
 
 END CBOR.

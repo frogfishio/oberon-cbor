@@ -1,3 +1,5 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
 (* Benchmark client: the workloads of benchmarks/README.md on the corpus of
    benchmarks/corpus.py, read once before timing (no disk I/O is timed).

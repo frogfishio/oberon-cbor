@@ -1,3 +1,6 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** CBOR as RFC 8949 diagnostic notation, written into an array you own. *)
 MODULE CBOR.Diag;
 (* RFC 8949 section 8 diagnostic notation, rendered from reader events, so
    it reflects the encoding: indefinite items as [_ ...], {_ ...} and
@@ -14,12 +17,12 @@ MODULE CBOR.Diag;
    * the items of a sequence separated by ", ".
    Heap-free.
 
-   Floats (DX.md CBOR-F1, CBOR-F2): RC2 has no binary64 bit cast, so a
+   Floats: the standard library has no binary64 bit cast, so a
    non-NaN value is built exactly with FLT and PACK. Text.Real gives the
    shortest digits only inside its own spelling, so that spelling is read
    back into digits and exponent and then spelled the RFC way.
 
-   Byte literals do not exist (DX.md CBOR-H1): words are written one
+   The language has no byte literals, so words are written one
    character at a time. *)
 IMPORT CBOR, Bytes, Buf, U := Bits.U64, Real := Text.Real, Unsigned := Text.Unsigned;
 
@@ -44,7 +47,7 @@ BEGIN
 END Hex;
 
 PROCEDURE Digits(VAR dst: ARRAY OF BYTE; VAR o: Out; v: UINT64);
-VAR buf: ARRAY 24 OF BYTE; n, i: INTEGER;
+VAR buf: ARRAY Unsigned.MaxBytes OF BYTE; n, i: INTEGER;
 BEGIN
   n := Unsigned.FormatBytes(buf, v, 10); ASSERT(n > 0);
   FOR i := 0 TO n - 1 DO Put(dst, o, buf[i]) END
@@ -52,7 +55,7 @@ END Digits;
 
 (* -1 - arg; for arg = 2^64 - 1 the result -2^64 has no UINT64 spelling. *)
 PROCEDURE Negative(VAR dst: ARRAY OF BYTE; VAR o: Out; arg: UINT64);
-VAR buf: ARRAY 24 OF BYTE; n, i, carry, d: INTEGER;
+VAR buf: ARRAY Unsigned.MaxBytes OF BYTE; n, i, carry, d: INTEGER;
 BEGIN
   Put(dst, o, ORD("-"));
   n := Unsigned.FormatBytes(buf, arg, 10); ASSERT(n > 0);
@@ -93,7 +96,7 @@ BEGIN
   Put(dst, o, 27H)
 END HexString;
 
-(* The exact REAL of a finite binary64 word (CBOR-F1 workaround). *)
+(* The exact REAL of a finite binary64 word. *)
 PROCEDURE ToReal(w: INTEGER): REAL;
 VAR e, frac: INTEGER; r: REAL;
 BEGIN
@@ -107,7 +110,7 @@ END ToReal;
 
 PROCEDURE Float(VAR dst: ARRAY OF BYTE; VAR o: Out; bits: UINT64);
 VAR w, e, frac, n, i, k, point, exp, expSign, x, nd: INTEGER;
-    text: ARRAY Real.MaxBytes OF BYTE; d: ARRAY 24 OF BYTE; neg, inExp, seenPoint: BOOLEAN;
+    text, d: ARRAY Real.MaxBytes OF BYTE; neg, inExp, seenPoint: BOOLEAN;
 BEGIN
   w := U.ToWord(bits); e := ASR(w, 52) MOD 2048; frac := w MOD Implicit; neg := w < 0;
   IF e = 2047 THEN
@@ -162,7 +165,7 @@ BEGIN
   END
 END Float;
 
-(* Render the whole input data[part] under limits (whose Sequence policy
+(** Render the whole input data[part] under limits (whose Sequence policy
    allows several items) as diagnostic notation appended to dst. Returns Ok,
    the reader's failure status (errorAt set), or CBOR.NoSpace. On failure
    used is unchanged; bytes of dst beyond used may have been written.

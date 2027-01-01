@@ -1,8 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0
 
-- Package the existing CBOR event reader, atomic writer, borrowed and retained
-  document facilities and diagnostic rendering.
-- License first-party package material under MIT; preserve the earlier RC2
-  qualification as historical evidence.
+- The first version: a resumable event reader, an all-or-nothing writer,
+  ordered map keys, borrowed and retained documents, and diagnostic notation.

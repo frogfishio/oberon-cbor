@@ -3,7 +3,6 @@ name = "cbor-test-contract"
 version = "0.1.0"
 dialect = "oberon/07z"
 encoding = "source/utf8"
-description = "Stage 1 external contract: the first public client of @oberon/cbor."
 files = ["src/**"]
 
 [dependencies]

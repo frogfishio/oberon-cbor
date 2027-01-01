@@ -1,8 +1,10 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** An index over one root item read with CBOR, kept in nodes you own. *)
 MODULE CBOR.Document;
 (* A bounded index over one validated root item, built from reader events.
 
-   Nodes live in a caller-owned ARRAY OF Node (Oberon-07z has no
-   runtime-sized buffers; DEFINITION 13), passed to every call. The
+   Nodes live in a caller-owned ARRAY OF Node, passed to every call. The
    encoded bytes stay where they are:
    * Borrowed: in the caller's array, which must keep the whole root in
      place while the document is used (no compaction).
@@ -18,8 +20,8 @@ MODULE CBOR.Document;
 
    Keys: the index supports integer and text keys. At root completion each
    map is checked for duplicate keys (integers by value, text by bytes) by
-   pairwise comparison, at most MaxPairs pairs per map: O(pairs^2), see
-   DX.md CBOR-S1. Maps with other key kinds are kept but not indexed. *)
+   pairwise comparison, at most MaxPairs pairs per map: O(pairs^2).
+   Maps with other key kinds are kept but not indexed. *)
 IMPORT CBOR, Bytes, U := Bits.U64;
 
 CONST
@@ -43,6 +45,11 @@ CONST
   Empty = 0; Building = 1; Ready = 2; Failed = 3;
 
 TYPE
+  (** One item of the document. kind, arg, width, indefinite and chunk are
+      those of its event. parent, first (child) and next (sibling) are node
+      indexes, -1 for none; count is its number of children. span is the
+      whole item and payload a string's payload, relative to the root's
+      first byte. indexed: a map whose keys are all integers or text. *)
   Node* = RECORD
     kind*: INTEGER;       (* CBOR event kind *)
     arg*: UINT64;
@@ -55,19 +62,25 @@ TYPE
     stamp: INTEGER
   END;
 
+  (** Names one node of one build of a document. *)
   Ref* = RECORD index, stamp: INTEGER END;
 
+  (** One document. mode is Borrowed or Retained. base: for Borrowed, the
+      array index of the root's first byte. length: root bytes so far. *)
   Doc* = RECORD
     mode*: INTEGER;
     state, stamp, count, capacity, depth: INTEGER;
     start: INTEGER;       (* stream offset of the root *)
     base*: INTEGER;       (* Borrowed: array index of the root's first byte *)
     length*: INTEGER;     (* root bytes so far *)
-    open, last: ARRAY CBOR.MaxDepth + 1 OF INTEGER
+    cur, last: INTEGER    (* the innermost open item and its last child so
+                             far, -1 for none; nodes link to their parent *)
   END;
 
 VAR serial: INTEGER;  (* stamps only grow: a Ref cannot match a later build *)
 
+(** Start a document in nodes, Borrowed or Retained; FALSE for another mode.
+    Every Ref of an earlier build into the same nodes becomes stale. *)
 PROCEDURE Begin*(VAR d: Doc; VAR nodes: ARRAY OF Node; mode: INTEGER): BOOLEAN;
 VAR ok: BOOLEAN;
 BEGIN
@@ -76,19 +89,21 @@ BEGIN
     INC(serial);
     d.mode := mode; d.state := Building; d.stamp := serial; d.count := 0;
     d.capacity := LEN(nodes); d.depth := 0; d.start := -1; d.base := -1; d.length := 0;
-    d.last[0] := -1
+    d.cur := -1; d.last := -1
   END
   RETURN ok
 END Begin;
 
-(* Forget the document; every Ref into it becomes stale. *)
+(** Forget the document; every Ref into it becomes stale. *)
 PROCEDURE Clear*(VAR d: Doc);
 BEGIN INC(serial); d.stamp := serial; d.state := Empty; d.count := 0
 END Clear;
 
+(** Whether the whole root has been added and checked. *)
 PROCEDURE IsReady*(d: Doc): BOOLEAN;
 BEGIN RETURN d.state = Ready END IsReady;
 
+(** Nodes in use. *)
 PROCEDURE Count*(d: Doc): INTEGER;
 BEGIN RETURN d.count END Count;
 
@@ -142,7 +157,7 @@ BEGIN
   RETURN status
 END CheckMap;
 
-(* Add one event that the reader delivered from data. Borrowed documents
+(** Add one event that the reader delivered from data. Borrowed documents
    require the root to stay in place in data. Returns Ok, or a failure
    that leaves the document failed. Completion (ev.complete) runs the
    duplicate check for Borrowed documents; CBOR.Retained runs it for its
@@ -168,25 +183,27 @@ BEGIN
         nodes[i].stamp := d.stamp;
         IF d.depth = 0 THEN nodes[i].parent := -1
         ELSE
-          p := d.open[d.depth - 1]; nodes[i].parent := p; INC(nodes[p].count);
-          IF d.last[d.depth] < 0 THEN nodes[p].first := i ELSE nodes[d.last[d.depth]].next := i END
+          p := d.cur; nodes[i].parent := p; INC(nodes[p].count);
+          IF d.last < 0 THEN nodes[p].first := i ELSE nodes[d.last].next := i END
         END;
-        d.last[d.depth] := i;
+        d.last := i;
         opens := (ev.kind = CBOR.Array) OR (ev.kind = CBOR.Map) OR (ev.kind = CBOR.Tag) OR ev.indefinite;
-        IF opens THEN d.open[d.depth] := i; INC(d.depth); d.last[d.depth] := -1 END
+        IF opens THEN d.cur := i; INC(d.depth); d.last := -1 END
       END;
       end := rel + ev.size; d.length := end;
       (* close the containers this event completed (ev.closed counts the
          indefinite container a break ends) *)
       closed := ev.closed;
       WHILE closed > 0 DO
-        DEC(d.depth); k := d.open[d.depth];
+        DEC(d.depth); k := d.cur;
         nodes[k].span.count := end - nodes[k].span.start;
         IF (nodes[k].kind = CBOR.Map) & (d.mode = Borrowed) & (status = Ok) THEN
           status := CheckMap(nodes, k, data, d.base);
           IF status = TooManyPairs THEN status := Ok END;
           IF status # Ok THEN status := Fail(d, status) END
         END;
+        (* the closed item is now the last child of its parent *)
+        d.last := k; d.cur := nodes[k].parent;
         DEC(closed)
       END;
       IF (status = Ok) & ev.complete & (d.mode = Borrowed) THEN d.state := Ready END
@@ -195,7 +212,8 @@ BEGIN
   RETURN status
 END Add;
 
-(* CBOR.Retained marks its documents ready after its own key check. *)
+(** Mark a Building document ready (ok) or failed. CBOR.Retained calls it
+   after its own key check. *)
 PROCEDURE Complete*(VAR d: Doc; ok: BOOLEAN);
 BEGIN
   IF (d.state = Building) & ok THEN d.state := Ready ELSIF d.state = Building THEN d.state := Failed END
@@ -207,6 +225,7 @@ BEGIN
          & (d.capacity = LEN(nodes)) & (nodes[r.index].stamp = d.stamp)
 END Valid;
 
+(** The root node of a ready document. *)
 PROCEDURE Root*(d: Doc; VAR nodes: ARRAY OF Node; VAR r: Ref): INTEGER;
 VAR status: INTEGER; t: Ref;
 BEGIN
@@ -215,7 +234,7 @@ BEGIN
   RETURN status
 END Root;
 
-(* Copy of the node r names. *)
+(** Copy of the node r names. *)
 PROCEDURE Get*(d: Doc; VAR nodes: ARRAY OF Node; r: Ref; VAR n: Node): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -223,7 +242,7 @@ BEGIN
   RETURN status
 END Get;
 
-(* The index-th child (0-based; for maps keys and values alternate). *)
+(** The index-th child (0-based; for maps keys and values alternate). *)
 PROCEDURE Child*(d: Doc; VAR nodes: ARRAY OF Node; r: Ref; index: INTEGER; VAR c: Ref): INTEGER;
 VAR status, k: INTEGER;
 BEGIN
@@ -236,7 +255,7 @@ BEGIN
   RETURN status
 END Child;
 
-(* Value of integer key in a map. *)
+(** Value of integer key in a map. *)
 PROCEDURE FindInt*(d: Doc; VAR nodes: ARRAY OF Node; map: Ref; key: INTEGER; VAR value: Ref): INTEGER;
 VAR status, k, kind: INTEGER; arg: UINT64;
 BEGIN
@@ -257,7 +276,7 @@ BEGIN
   RETURN status
 END FindInt;
 
-(* Value of text key (key[part]) in a map of a Borrowed document whose
+(** Value of text key (key[part]) in a map of a Borrowed document whose
    bytes are in data. *)
 PROCEDURE FindText*(d: Doc; VAR nodes: ARRAY OF Node; data: ARRAY OF BYTE; map: Ref;
                     key: ARRAY OF BYTE; part: Bytes.Range; VAR value: Ref): INTEGER;
@@ -281,7 +300,7 @@ BEGIN
   RETURN status
 END FindText;
 
-(* Absolute coordinates, in the borrowed array, of a node's exact
+(** Absolute coordinates, in the borrowed array, of a node's exact
    original bytes (span) and payload. *)
 PROCEDURE Span*(d: Doc; VAR nodes: ARRAY OF Node; r: Ref; VAR span, payload: Bytes.Range): INTEGER;
 VAR status: INTEGER;
@@ -294,11 +313,11 @@ BEGIN
   RETURN status
 END Span;
 
-(* First child of r, Missing for none. *)
+(** First child of r, Missing for none. *)
 PROCEDURE First*(d: Doc; VAR nodes: ARRAY OF Node; r: Ref; VAR c: Ref): INTEGER;
 BEGIN RETURN Child(d, nodes, r, 0, c) END First;
 
-(* Following sibling of r (in maps: key, value, key, ...), Missing at the end. *)
+(** Following sibling of r (in maps: key, value, key, ...), Missing at the end. *)
 PROCEDURE NextSibling*(d: Doc; VAR nodes: ARRAY OF Node; r: Ref; VAR s: Ref): INTEGER;
 VAR status: INTEGER;
 BEGIN
@@ -333,21 +352,31 @@ BEGIN
   RETURN status
 END PutNode;
 
+(* The nearest indefinite item that encloses node k inside the subtree of
+   root, or -1. Nodes are in document order, so an ancestor outside the
+   subtree has an index below root. *)
+PROCEDURE OpenAbove(VAR nodes: ARRAY OF Node; k, root: INTEGER): INTEGER;
+BEGIN
+  REPEAT k := nodes[k].parent UNTIL (k < root) OR nodes[k].indefinite;
+  IF k < root THEN k := -1 END
+  RETURN k
+END OpenAbove;
+
 (* Visit the subtree of r in document order: pass 0 sums the size into
    used, pass 1 writes. Indefinite containers and strings keep their
-   indefinite form and get a break after their last member. *)
+   indefinite form and get a break after their last member. tmp holds the
+   longest head. LIMITS.md#rfc-8949-head *)
 PROCEDURE Walk(VAR nodes: ARRAY OF Node; root: INTEGER; data: ARRAY OF BYTE; base: INTEGER;
                write: BOOLEAN; VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
-VAR status, i, end, top, u: INTEGER; open: ARRAY CBOR.MaxDepth + 1 OF INTEGER;
-    tmp: ARRAY 16 OF BYTE;
+VAR status, i, end, cur, u: INTEGER; tmp: ARRAY 9 OF BYTE;
 BEGIN
-  status := Ok; top := 0; i := root;
+  status := Ok; cur := -1; i := root;   (* cur: the innermost open indefinite item *)
   end := nodes[root].span.start + nodes[root].span.count;
   WHILE (status = Ok) & (i < LEN(nodes)) & (i >= 0) DO
     (* close indefinite items that end before node i *)
-    WHILE (status = Ok) & (top > 0)
-          & (nodes[i].span.start >= nodes[open[top - 1]].span.start + nodes[open[top - 1]].span.count) DO
-      DEC(top);
+    WHILE (status = Ok) & (cur >= 0)
+          & (nodes[i].span.start >= nodes[cur].span.start + nodes[cur].span.count) DO
+      cur := OpenAbove(nodes, cur, root);
       IF write THEN status := CBOR.WriteBreak(dst, used) ELSE INC(used) END
     END;
     IF status = Ok THEN
@@ -358,19 +387,19 @@ BEGIN
           INC(used, nodes[i].payload.count)
         END
       END;
-      IF nodes[i].indefinite THEN open[top] := i; INC(top) END
+      IF nodes[i].indefinite THEN cur := i END
     END;
     INC(i);
     IF (i < LEN(nodes)) & ((nodes[i].stamp # nodes[root].stamp) OR (nodes[i].span.start >= end)) THEN i := -1 END
   END;
-  WHILE (status = Ok) & (top > 0) DO
-    DEC(top);
+  WHILE (status = Ok) & (cur >= 0) DO
+    cur := OpenAbove(nodes, cur, root);
     IF write THEN status := CBOR.WriteBreak(dst, used) ELSE INC(used) END
   END
   RETURN status
 END Walk;
 
-(* Append the preferred serialization (shortest heads, shortest exact
+(** Append the preferred serialization (shortest heads, shortest exact
    floats) of the subtree r of a Borrowed document to dst. Indefinite
    lengths are kept. Atomic: on NoSpace nothing is written. *)
 PROCEDURE Write*(d: Doc; VAR nodes: ARRAY OF Node; data: ARRAY OF BYTE; r: Ref;
@@ -389,10 +418,11 @@ BEGIN
   RETURN status
 END Write;
 
-(* For CBOR.Retained: the node and validity check without exposing state. *)
+(** Whether r names a node of this build of d in nodes. *)
 PROCEDURE Check*(d: Doc; VAR nodes: ARRAY OF Node; r: Ref): BOOLEAN;
 BEGIN RETURN Valid(d, nodes, r) END Check;
 
+(** The build's stamp: it changes with every Begin and Clear. *)
 PROCEDURE Stamp*(d: Doc): INTEGER;
 BEGIN RETURN d.stamp END Stamp;
 

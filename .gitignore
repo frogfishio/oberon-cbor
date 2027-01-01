@@ -7,3 +7,6 @@ QUALIFICATION.md
 /evidence/
 /*HANDOFF.md
 /RC3-MIGRATION.md
+*.bin
+/trace
+/rfc8949.txt

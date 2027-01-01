@@ -1,3 +1,7 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** A CBOR.Document whose bytes are kept in an Arena block, so the input
+    buffer can be reused while it is built. *)
 MODULE CBOR.Retained;
 (* An arena-retained CBOR.Document. Each event's exact bytes are written into
    one Arena block reserved at Begin, so the reader's scratch buffer can be
@@ -5,7 +9,7 @@ MODULE CBOR.Retained;
    until the block is retired (Arena.Rewind, Reset or Release); after that
    every access returns Document.Stale.
 
-   Costs this layer cannot avoid with RC2 (DX.md CBOR-A1, CBOR-A2):
+   Costs of keeping the bytes in an Arena:
    * Arena blocks can be read only by copying out, so a text-key lookup
      copies each candidate key into a local buffer before comparing, and
      the duplicate check copies both keys of every compared pair.
@@ -21,11 +25,12 @@ CONST
   Ok* = 0;
 
 TYPE
+  (** The Arena block that holds one document's bytes. *)
   Store* = RECORD block: Arena.Block; reserved: INTEGER END;
 
 VAR left, right: ARRAY KeyBytes OF BYTE;  (* copy-out buffers *)
 
-(* Start a retained document with room for reserve root bytes. *)
+(** Start a retained document with room for reserve root bytes. *)
 PROCEDURE Begin*(VAR d: D.Doc; VAR nodes: ARRAY OF D.Node; VAR s: Store;
                  VAR h: Arena.Handle; reserve: INTEGER): INTEGER;
 VAR status: INTEGER;
@@ -99,7 +104,7 @@ BEGIN
   RETURN status
 END CheckMaps;
 
-(* Add one reader event; data is the array the event was read from. *)
+(** Add one reader event; data is the array the event was read from. *)
 PROCEDURE Add*(VAR d: D.Doc; VAR nodes: ARRAY OF D.Node; s: Store; VAR h: Arena.Handle;
                data: ARRAY OF BYTE; ev: CBOR.Event): INTEGER;
 VAR status: INTEGER;
@@ -120,7 +125,7 @@ BEGIN
   RETURN status
 END Add;
 
-(* Value of text key (key[part]) in a map, comparing each candidate after
+(** Value of text key (key[part]) in a map, comparing each candidate after
    copying it out of the arena. *)
 PROCEDURE FindText*(d: D.Doc; VAR nodes: ARRAY OF D.Node; s: Store; h: Arena.Handle; map: D.Ref;
                     key: ARRAY OF BYTE; part: Bytes.Range; VAR value: D.Ref): INTEGER;
@@ -149,7 +154,7 @@ BEGIN
   RETURN status
 END FindText;
 
-(* Append the exact original bytes of node r to dst (Buf rules). *)
+(** Append the exact original bytes of node r to dst (Buf rules). *)
 PROCEDURE CopySpan*(d: D.Doc; VAR nodes: ARRAY OF D.Node; s: Store; h: Arena.Handle; r: D.Ref;
                     VAR dst: ARRAY OF BYTE; VAR used: INTEGER): INTEGER;
 VAR status: INTEGER; n: D.Node;
@@ -167,7 +172,7 @@ BEGIN
   RETURN status
 END CopySpan;
 
-(* Like Document.Get, but also stale once the storage is retired. *)
+(** Like Document.Get, but also stale once the storage is retired. *)
 PROCEDURE Get*(d: D.Doc; VAR nodes: ARRAY OF D.Node; s: Store; h: Arena.Handle; r: D.Ref;
                VAR n: D.Node): INTEGER;
 VAR status: INTEGER;
